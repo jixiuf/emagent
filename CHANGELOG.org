@@ -14,10 +14,12 @@ Notable changes to ~emagent~ and ~emagent-acp-client~.
   when the agent sends none, the session id carries the line instead of an
   invented directory name.  The header line cuts a long title to the new
   ~emagent-title-width~ (default 48; nil shows it in full).
-- Delete a never-used session when its last chat buffer dies: a session that
-  carried a turn is never deleted, an agent without the advertised
-  ~sessionCapabilities.delete~ is tolerated, and the new
-  ~emagent-delete-empty-session~ (default t) turns it off.
+- Delete a session that emagent created through ~session/new~ and that never
+  sent a prompt, when its last chat buffer dies.  A resumed or loaded session
+  is never deleted: ACP does not replay the history, so an empty local
+  transcript does not establish that the remote session is unused.  An agent
+  without the advertised ~sessionCapabilities.delete~ is tolerated, and the
+  new ~emagent-delete-empty-session~ (default t) turns the behavior off.
 
 * 2026-12-08
 

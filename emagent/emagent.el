@@ -2018,30 +2018,38 @@ NAME is the buffer name; the default names the agent and directory."
     (emagent--update-global-mode-line)))
 
 (defcustom emagent-delete-empty-session t
-  "Non-nil deletes a never-used session when its last chat buffer dies.
+  "Non-nil deletes a never-used session that emagent created itself.
 Opening a chat creates a session at once, so closing a buffer that
 never sent a prompt would otherwise leave an empty session in the
-agent's `session/list'.  Deletion needs the agent's advertised
-`sessionCapabilities.delete'; without it the empty session stays.
-A session that sent a prompt, received a replay, or still has views
-is never deleted."
+agent's `session/list'.  Only sessions that emagent created through
+`session/new' and that never sent a prompt qualify; a resumed or
+loaded session is never deleted, because `session/resume' and
+`session/load' do not replay the history and an empty local
+transcript does not prove the session is unused.
+Deletion needs the agent's advertised `sessionCapabilities.delete';
+without it the session stays.  A session that sent a prompt, received
+a replay, or still has views is never deleted."
   :type 'boolean
   :group 'emagent)
 
 (defun emagent--kill-buffer ()
   "Detach the view of this buffer.
-A session that never carried a turn is deleted, so that a chat the
-user only looked at does not leave an empty entry in the history."
+A session that emagent created and that never carried a turn is
+deleted, so that a chat the user only looked at does not leave an
+empty entry in the history.  A resumed or loaded session is never
+deleted: ACP does not replay the history, so an empty local
+transcript does not establish that the remote session is unused."
   (when emagent--buffer-view
     (let ((session (emagent--view-session emagent--buffer-view)))
-      ;; Not yet attached, or the user wrote: keep the session.
+      ;; Created by emagent, never used, no other view, still idle: delete it.
+      ;; `loading' is the state of a resumed or loaded session, which has no
+      ;; `:emagent-new' flag and is never deleted.
       (when (and emagent-delete-empty-session
                  session
-                 (null (emagent-acp-session-transcript session))
+                 (emagent--plist session :emagent-new)
                  (null (emagent-acp-session-pending-permissions session))
                  (null (cdr (emagent--session-views session)))
-                 (memq (emagent-acp-session-state session)
-                       '(idle loading)))
+                 (eq (emagent-acp-session-state session) 'idle))
         (setf (emagent-acp-session-state session) 'closed)
         ;; Like `emagent-acp-session-close': forget the session, so the
         ;; connection may close with the last view.
@@ -2190,6 +2198,14 @@ view's buffer go to `emagent-acp-session-new'.  Then call
      #'emagent-acp-session-new
      connection (emagent--view-directory view)
      :on-success (lambda (session)
+                   ;; A session that emagent created itself and that has
+                   ;; never sent a prompt is eligible for deletion when its
+                   ;; last view dies; see `emagent--kill-buffer'.
+                   ;; `session/resume' and `session/load' never replay the
+                   ;; history, so sessions they return are never eligible.
+                   (when (buffer-live-p (emagent--view-buffer view))
+                     (emagent--plist-put session :emagent-new
+                                         (null (emagent-acp-session-transcript session))))
                    (let ((buffer (emagent--view-buffer view)))
                      (if (not (buffer-live-p buffer))
                          ;; The chat was killed while the agent made it.
@@ -2489,6 +2505,8 @@ embedded context, otherwise link files and quote regions."
      session blocks
      :on-error (lambda (_session err)
                  (emagent--note view (format "Error: %s" (emagent--error-text err)))))
+    ;; The session carried a turn: it is never eligible for deletion now.
+    (emagent--plist-put session :emagent-new nil)
     (setf (emagent--view-attachments view) nil)
     (emagent--history-add text)
     ;; Now, not from a timer: the reply comes through the filter and a

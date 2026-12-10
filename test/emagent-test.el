@@ -819,6 +819,38 @@
           (kill-buffer (emagent--view-buffer (emagent-test-chat-view chat)))))
       (should-not deleted))))
 
+(ert-deftest emagent-kill-resumed-buffer-keeps-the-session ()
+  "A resumed session is never deleted, even with an empty transcript.
+\`session/resume' does not replay the history, so an empty local
+transcript does not establish that the remote session is unused."
+  (let ((emagent-test--caps '(:loadSession t :promptCapabilities nil
+                              :sessionCapabilities (:list t :resume t :delete t :close nil)))
+        session)
+    (emagent-test-with-chat chat
+      (let ((view (emagent--make-view (emagent-test-chat-connection chat)
+                                      temporary-file-directory)))
+        (unwind-protect
+            (progn
+              (emagent-acp-session-resume (emagent-test-chat-connection chat)
+                                          "old" temporary-file-directory
+                                          :on-success
+                                          (lambda (s)
+                                            (setq session s)
+                                            (emagent--attach view s)))
+              (emagent-test--reply chat nil)
+              (should (eq (emagent--view-session view) session))
+              ;; Resume never replays: the transcript is empty, and this
+              ;; is not evidence that the remote session is unused.
+              (should-not (emagent-acp-session-transcript session))
+              (let ((kill-buffer-query-functions nil))
+                (kill-buffer (emagent--view-buffer view)))
+              ;; No `session/delete' went out; the usual detach closed it.
+              (should (eq (emagent-acp-session-state session) 'closed))
+              (should-not (seq-find
+                           (lambda (m) (equal (plist-get m :method) "session/delete"))
+                           (emagent-test-wire-messages (emagent-test-chat-wire chat)))))
+          (emagent--detach view))))))
+
 ;;;; Lifecycle hooks
 
 (defvar emagent-test--queue nil
