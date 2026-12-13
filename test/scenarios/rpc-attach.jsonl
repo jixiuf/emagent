@@ -1,0 +1,3 @@
+{"expect": {"method": "initialize"}}
+{"send": {"method": "hello", "params": {"n": 1}}}
+{"sleep": 5}
