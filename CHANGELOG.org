@@ -20,6 +20,11 @@ Notable changes to ~emagent~ and ~emagent-acp-client~.
 
 * 2026-12-13
 
+- ~emagent-acp-rpc-attach~ speaks ACP over a process that another program
+  started, for an agent whose PTY and lifetime belong to a terminal
+  multiplexer.  The caller feeds each chunk it reads with
+  ~emagent-acp-rpc-feed~, and ~emagent-acp-rpc-shutdown~ closes the channel
+  without stopping that process.
 - Prefer cached npm packages when starting the default Claude and Codex
   agents, with network fallback when packages are missing from the cache.
 

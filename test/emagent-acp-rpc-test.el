@@ -291,6 +291,36 @@
           (should called))
       (emagent-acp-rpc-shutdown rpc))))
 
+;;;; Attaching to a process someone else started
+
+(ert-deftest emagent-acp-rpc-attach-speaks-over-the-process ()
+  "An attached peer reads and writes the process the caller owns."
+  (let* ((seen nil)
+         (process (make-process
+                   :name "emagent-attach-test"
+                   :command (emagent-test-fake-agent-command "rpc-attach")
+                   :connection-type 'pipe
+                   :coding 'utf-8-unix :noquery t))
+         (rpc (emagent-acp-rpc-attach
+               :process process
+               :request-handler (lambda (_r _id _m _p reply)
+                                  (funcall reply :result (list :echo "ok")))
+               :notification-handler (lambda (_r m p) (push (cons m p) seen)))))
+    (unwind-protect
+        (progn
+          ;; The filter belongs to the caller, so the caller feeds what it reads.
+          (set-process-filter process
+                              (lambda (_p text) (emagent-acp-rpc-feed rpc text)))
+          (process-send-string
+           process "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+          ;; The agent answered our request and sent one of its own.
+          (should (emagent-test-wait (lambda () (assoc "hello" seen))))
+          ;; Shutdown ends the channel but leaves the caller's process alone.
+          (emagent-acp-rpc-shutdown rpc)
+          (should-not (emagent-acp-rpc-live-p rpc))
+          (should (process-live-p process)))
+      (when (process-live-p process) (delete-process process)))))
+
 (provide 'emagent-acp-rpc-test)
 
 ;;; emagent-acp-rpc-test.el ends here

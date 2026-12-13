@@ -77,6 +77,7 @@ routed in each drain."
   (name nil :documentation "Display name, used in logs.")
   (send-function nil :documentation "Function of one string: write a line.")
   (process nil :documentation "The agent process, or nil for a test transport.")
+  (owned t :documentation "Non-nil when this peer started PROCESS and may stop it.")
   (next-id 0 :documentation "Next outgoing request id.")
   (pending (make-hash-table :test #'eql)
            :documentation "Outgoing request id -> (METHOD SUCCESS ERROR).")
@@ -435,25 +436,67 @@ Return the `emagent-acp-rpc' object."
                :coding 'utf-8-unix
                :noquery t
                :stderr stderr
-               :filter (lambda (_process text)
-                         (emagent-acp-rpc--log rpc 'in text)
-                         (emagent-acp-rpc-receive rpc text))
-               :sentinel
-               (lambda (process event)
-                 (unless (process-live-p process)
-                   ;; Let the stderr pipe deliver its remaining output.  A
-                   ;; descendant may hold it open after the agent exits.
-                   (when (process-live-p stderr)
-                     (run-at-time emagent-acp-shutdown-grace nil
-                                  (lambda ()
-                                    (when (process-live-p stderr)
-                                      (delete-process stderr)))))
-                   (emagent-acp-rpc--closed rpc (string-trim event))))))
+               :filter (emagent-acp-rpc--filter rpc)
+               :sentinel (emagent-acp-rpc--sentinel rpc stderr)))
       (unless process
         (delete-process stderr)))
-    (setf (emagent-acp-rpc-process rpc) process
-          (emagent-acp-rpc-send-function rpc)
-          (lambda (line) (process-send-string process line)))
+    (emagent-acp-rpc--bind rpc process)
+    rpc))
+
+(defun emagent-acp-rpc--filter (rpc)
+  "Return the process filter that feeds RPC and logs what arrives."
+  (lambda (_process text)
+    (emagent-acp-rpc--log rpc 'in text)
+    (emagent-acp-rpc-receive rpc text)))
+
+(defun emagent-acp-rpc-feed (rpc text)
+  "Feed TEXT from the peer's output into RPC, as a process filter does.
+An attached peer (`emagent-acp-rpc-attach') has a filter that
+belongs to whoever started its process; the caller passes each
+chunk it reads here instead."
+  (emagent-acp-rpc--log rpc 'in text)
+  (emagent-acp-rpc-receive rpc text))
+
+(defun emagent-acp-rpc--sentinel (rpc stderr)
+  "Return the process sentinel that closes RPC, letting STDERR drain first."
+  (lambda (process event)
+    (unless (process-live-p process)
+      ;; Let the stderr pipe deliver its remaining output.  A descendant
+      ;; may hold it open after the agent exits.
+      (when (process-live-p stderr)
+        (run-at-time emagent-acp-shutdown-grace nil
+                     (lambda ()
+                       (when (process-live-p stderr)
+                         (delete-process stderr)))))
+      (emagent-acp-rpc--closed rpc (string-trim event)))))
+
+(defun emagent-acp-rpc--bind (rpc process)
+  "Make RPC write to and read from PROCESS."
+  (setf (emagent-acp-rpc-process rpc) process
+        (emagent-acp-rpc-send-function rpc)
+        (lambda (line) (process-send-string process line)))
+  rpc)
+
+(cl-defun emagent-acp-rpc-attach (&key name process request-handler
+                                       notification-handler error-handler
+                                       exit-handler log-function)
+  "Speak ACP over PROCESS, an agent that another program started.
+Use this when the agent's PTY and lifetime belong to someone else,
+such as a terminal that a terminal multiplexer runs: the caller
+keeps the process, and RPC only reads from and writes to it.
+NAME is the display name (default: the process name).
+The other keys are as in `emagent-acp-rpc-make'.
+Return the `emagent-acp-rpc' object."
+  (let ((rpc (emagent-acp-rpc-make
+              :name (or name (process-name process))
+              :request-handler request-handler
+              :notification-handler notification-handler
+              :error-handler error-handler :exit-handler exit-handler
+              :log-function log-function)))
+    ;; Neither the filter nor the sentinel is replaced, and the process is
+    ;; not killed: the caller owns them.  Only the channel to it is ours.
+    (emagent-acp-rpc--bind rpc process)
+    (setf (emagent-acp-rpc-owned rpc) nil)
     rpc))
 
 (defun emagent-acp-rpc-live-p (rpc)
@@ -465,10 +508,13 @@ Return the `emagent-acp-rpc' object."
 (defun emagent-acp-rpc-shutdown (rpc)
   "Close RPC: close the agent's stdin, then stop its process group.
 The agent gets SIGTERM, then SIGKILL after
-`emagent-acp-shutdown-grace' seconds.  Safe to call twice."
-  (let ((process (emagent-acp-rpc-process rpc)))
+`emagent-acp-shutdown-grace' seconds.  Safe to call twice.
+A process that `emagent-acp-rpc-attach' took over is left
+running: its owner decides when it ends."
+  (let ((process (emagent-acp-rpc-process rpc))
+        (owned (emagent-acp-rpc-owned rpc)))
     (emagent-acp-rpc--closed rpc "shutdown")
-    (when (and process (process-live-p process))
+    (when (and owned process (process-live-p process))
       (ignore-errors (process-send-eof process))
       (let ((pid (process-id process)))
         ;; A negative pid signals the whole process group, so the
