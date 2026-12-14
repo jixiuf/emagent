@@ -1487,8 +1487,8 @@ to `emagent--start-session'."
            :error (list :code -32000 :message "Session is busy")))
     (should (equal "session/new" (plist-get (emagent-test-wire-last wire) :method)))))
 
-(ert-deftest emagent-mirror-session-opens-a-core-terminal ()
-  "A new chat asks herdr-core to show its session in a terminal."
+(ert-deftest emagent-ensure-session-terminal-opens-a-core-terminal ()
+  "A chat without a terminal asks herdr-core to show its session in one."
   (emagent-test-with-chat chat
     (let ((calls nil))
       (cl-letf (((symbol-function 'executable-find)
@@ -1498,10 +1498,15 @@ to `emagent--start-session'."
                    (when (equal name "fake")
                      '(:command ("x") :resume-command ("grok" "--resume")))))
                 ((symbol-function 'call-process)
-                 (lambda (_program _infile _destination _display &rest args)
-                   (setq calls args)
-                   0)))
-        (emagent--mirror-session (emagent-test-chat-session chat))
+                 (lambda (_program _infile destination _display &rest args)
+                   (if (equal (car args) "ls")
+                       (progn
+                         (when (eq destination t)
+                           (insert "{\"terminals\":[]}"))
+                         0)
+                     (setq calls args)
+                     0))))
+        (emagent--ensure-session-terminal (emagent-test-chat-session chat))
         (should (equal (seq-take calls 5)
                        '("run" "--bg" "--json" "--name" "fake-s1")))
         (should (member "--cwd" calls))
@@ -1509,7 +1514,7 @@ to `emagent--start-session'."
         (should (member "--resume" calls))
         (should (equal (car (last calls)) "s1"))))))
 
-(ert-deftest emagent-mirror-session-needs-a-resume-command ()
+(ert-deftest emagent-ensure-session-terminal-needs-a-resume-command ()
   "An agent without `:resume-command' opens no terminal."
   (emagent-test-with-chat chat
     (let ((calls nil))
@@ -1517,10 +1522,10 @@ to `emagent--start-session'."
                  (lambda (_name) "/usr/bin/hc"))
                 ((symbol-function 'emagent-agent) (lambda (_name) '(:command ("x"))))
                 ((symbol-function 'call-process) (lambda (&rest _) (setq calls t))))
-        (emagent--mirror-session (emagent-test-chat-session chat))
+        (emagent--ensure-session-terminal (emagent-test-chat-session chat))
         (should-not calls)))))
 
-(ert-deftest emagent-mirror-session-honors-the-option ()
+(ert-deftest emagent-ensure-session-terminal-honors-the-option ()
   "`emagent-mirror-sessions' nil opens no terminal."
   (emagent-test-with-chat chat
     (let ((calls nil)
@@ -1530,8 +1535,53 @@ to `emagent--start-session'."
                 ((symbol-function 'emagent-agent)
                  (lambda (_name) '(:command ("x") :resume-command ("grok" "--resume"))))
                 ((symbol-function 'call-process) (lambda (&rest _) (setq calls t))))
-        (emagent--mirror-session (emagent-test-chat-session chat))
+        (emagent--ensure-session-terminal (emagent-test-chat-session chat))
         (should-not calls)))))
+
+(ert-deftest emagent-ensure-session-terminal-skips-an-existing-terminal ()
+  "A terminal that already has the session name is not duplicated."
+  (emagent-test-with-chat chat
+    (let ((runs nil))
+      (cl-letf (((symbol-function 'executable-find) (lambda (_name) "/usr/bin/hc"))
+                ((symbol-function 'emagent-agent)
+                 (lambda (_name) '(:command ("x") :resume-command ("grok" "--resume"))))
+                ((symbol-function 'call-process)
+                 (lambda (_program _infile destination _display &rest args)
+                   (if (equal (car args) "ls")
+                       (progn
+                         (when (eq destination t)
+                           (insert "{\"terminals\":[{\"name\":\"fake-s1\"}]}"))
+                         0)
+                     (when (equal (car args) "run") (setq runs t))
+                     0))))
+        (should-not (emagent--ensure-session-terminal (emagent-test-chat-session chat)))
+        (should-not runs)))))
+
+(ert-deftest emagent-ensure-session-terminal-skips-a-held-session ()
+  "A session named by a live process in the holders file is not duplicated."
+  (emagent-test-with-chat chat
+    (let ((file (make-temp-file "emagent-holders" nil ".json"))
+          (runs nil))
+      (unwind-protect
+          (progn
+            (with-temp-file file
+              (insert (format "[{\"session_id\":\"s1\",\"pid\":%d}]"
+                              (emacs-pid))))
+            (cl-letf (((symbol-function 'executable-find)
+                       (lambda (_name) "/usr/bin/hc"))
+                      ((symbol-function 'emagent-agent)
+                       (lambda (_name)
+                         (list :command '("x")
+                               :resume-command '("grok" "--resume")
+                               :session-holders-file file)))
+                      ((symbol-function 'call-process)
+                       (lambda (_program _infile _destination _display &rest args)
+                         (when (equal (car args) "run") (setq runs t))
+                         3)))
+              (should-not (emagent--ensure-session-terminal
+                           (emagent-test-chat-session chat)))
+              (should-not runs)))
+        (delete-file file)))))
 
 (ert-deftest emagent-terminal-name-stays-within-herdr-core-limits ()
   "Terminal names hold only the characters herdr-core accepts."

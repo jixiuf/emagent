@@ -24,7 +24,8 @@
     ;; machine, so a session it started (in a terminal, or from a phone)
     ;; is listed and can be resumed here, and both see the same turns.
     ("Grok" :command ("grok" "agent" "--leader" "stdio")
-            :resume-command ("grok" "--resume")))
+            :resume-command ("grok" "--resume")
+            :session-holders-file "~/.grok/active_sessions.json"))
   "The ACP agents that `emagent' can start.
 Each entry is (NAME . PLIST).  PLIST has `:command', a list of
 strings, and optionally `:environment', either a list of
@@ -35,10 +36,15 @@ read on demand, such as an API key in `auth-source', need not be
 stored here.  `:resume-command' is a command that opens a given
 session in the agent's own terminal with the session id appended;
 when set, `emagent-mirror-sessions' can show a chat's session in a
-herdr-core terminal, so a terminal client such as a phone sees it."
+herdr-core terminal, so a terminal client such as a phone sees it.
+`:session-holders-file' names a JSON file that lists the live
+terminal processes of the agent as objects with `session_id' and
+`pid' fields; a session named there is not opened in a second
+terminal."
   :type '(alist :key-type (string :tag "Name")
                 :value-type (plist :options ((:command (repeat string))
                                              (:resume-command (repeat string))
+                                             (:session-holders-file string)
                                              (:environment (choice (repeat string)
                                                                   function)))))
   :group 'emagent)

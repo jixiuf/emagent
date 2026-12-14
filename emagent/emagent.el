@@ -2006,6 +2006,7 @@ NAME is the buffer name; the default names the agent and directory."
       (push (list 'tool (emagent-acp-tool-call-id entry)) (emagent--view-ops view))))
   (emagent--schedule view 0)
   (run-at-time 0 nil #'emagent--notify-created view session)
+  (emagent--ensure-session-terminal session)
   (run-hooks 'emagent--sessions-changed-hook))
 
 (defun emagent--notify-created (view session)
@@ -2289,35 +2290,79 @@ the chat unusable."
         (funcall function view)))))
 
 (defcustom emagent-mirror-sessions t
-  "Whether a new chat opens its session in a herdr-core terminal.
+  "Whether a chat shows its session in a herdr-core terminal.
 When non-nil, herdr-core's `hc' is installed, and the agent names a
-`:resume-command' in `emagent-agents', starting a chat creates a
-herdr-core terminal that runs that command for the new session.  A
-terminal client, such as a phone, then sees the conversation in its
-terminal list.  The terminal belongs to herdr-core, so it outlives
-Emacs and is closed from its own client."
+`:resume-command' in `emagent-agents', attaching a chat to a session
+makes sure a herdr-core terminal shows that session.  A terminal
+client, such as a phone, then sees the conversation in its terminal
+list.  The terminal belongs to herdr-core: it outlives Emacs, closing
+the chat leaves it, and closing it leaves the session.  Opening the
+chat again brings the terminal back.  Set this to nil to never
+create a terminal."
   :type 'boolean
   :group 'emagent)
 
-(defun emagent--mirror-session (session)
-  "Open SESSION in a herdr-core terminal when the agent allows it.
-Does nothing unless `emagent-mirror-sessions' is non-nil, `hc' is
-installed, and the session's agent has a `:resume-command'.  A
-failure is ignored: the chat works without the terminal."
+(defun emagent--ensure-session-terminal (session)
+  "Show SESSION in a herdr-core terminal unless one already shows it.
+Return non-nil when it asked herdr-core to start a terminal.  A
+terminal already shows SESSION when the agent's `:session-holders-file'
+names a live process for it, or when herdr-core has a terminal with
+the name emagent gives this session.  See `emagent-mirror-sessions'."
   (when-let* ((emagent-mirror-sessions)
               (hc (executable-find "hc"))
               (connection (emagent-acp-session-connection session))
               (agent (emagent-acp-connection-name connection))
-              (resume (plist-get (emagent-agent agent) :resume-command))
+              (entry (emagent-agent agent))
+              (resume (plist-get entry :resume-command))
               (id (emagent-acp-session-id session))
-              (directory (emagent-acp-session-cwd session)))
-    (ignore-errors
-      (apply #'call-process hc nil nil nil
-             (append (list "run" "--bg" "--json"
-                           "--name" (emagent--terminal-name agent id)
-                           "--cwd" directory
-                           "--no-parent" "--no-notify" "--")
-                     resume (list id))))))
+              (directory (emagent-acp-session-cwd session))
+              (name (emagent--terminal-name agent id)))
+    (unless (or (emagent--session-holder-p session entry)
+                (emagent--terminal-exists-p hc name))
+      (ignore-errors
+        (apply #'call-process hc nil nil nil
+               (append (list "run" "--bg" "--json"
+                             "--name" name
+                             "--cwd" directory
+                             "--no-parent" "--no-notify" "--")
+                       resume (list id)))
+        t))))
+
+(defun emagent--terminal-exists-p (hc name)
+  "Return non-nil when herdr-core's HC has a live terminal named NAME."
+  (with-temp-buffer
+    (and (eq 0 (call-process hc nil t nil "ls" "--json"))
+         (ignore-errors
+           (cl-some (lambda (terminal)
+                      (equal (gethash "name" terminal) name))
+                    (gethash "terminals"
+                             (json-parse-string (buffer-string)
+                                                :array-type 'list
+                                                :object-type 'hash-table
+                                                :null-object nil
+                                                :false-object nil)))))))
+
+(defun emagent--session-holder-p (session entry)
+  "Return non-nil when a live terminal process already shows SESSION.
+ENTRY may name `:session-holders-file', a JSON file of objects with
+`session_id' and `pid' fields."
+  (when-let* ((file (plist-get entry :session-holders-file))
+              (path (expand-file-name file))
+              (id (emagent-acp-session-id session)))
+    (when (file-readable-p path)
+      (ignore-errors
+        (with-temp-buffer
+          (insert-file-contents path)
+          (cl-some (lambda (holder)
+                     (and (equal (gethash "session_id" holder) id)
+                          (let ((pid (gethash "pid" holder)))
+                            (and (integerp pid)
+                                 (process-attributes pid)))))
+                   (json-parse-string (buffer-string)
+                                      :array-type 'list
+                                      :object-type 'hash-table
+                                      :null-object nil
+                                      :false-object nil)))))))
 
 (defun emagent--terminal-name (agent id)
   "Return a herdr-core terminal name for AGENT's session ID.
@@ -2352,7 +2397,6 @@ view's buffer go to `emagent-acp-session-new'.  Then call
                          (emagent-acp-session-close session)
                        (emagent--plist-put session :emagent-created t)
                        (emagent--attach view session)
-                       (emagent--mirror-session session)
                        (emagent--run-on-session view))))
      :on-error
      (lambda (err)
