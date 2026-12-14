@@ -17,6 +17,10 @@ Notable changes to ~emagent~ and ~emagent-acp-client~.
   is refused until that chat has a session.  The buffer stays when the
   target is busy or the session fails to start.  The prompt is not added
   to the prompt history.
+- Add Grok to the default agent registry, started as ~grok agent --leader
+  stdio~.  It joins the Grok process already running on the machine, so the
+  sessions that process started (in a terminal or from a phone) appear in
+  =C-c C-s= and can be resumed here, and both sides see the same turns.
 
 * 2026-12-13
 

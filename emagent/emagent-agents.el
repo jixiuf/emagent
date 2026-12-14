@@ -19,7 +19,11 @@
 (defcustom emagent-agents
   '(("Claude" :command ("npx" "--prefer-offline" "-y" "@agentclientprotocol/claude-agent-acp"))
     ("Codex" :command ("npx" "--prefer-offline" "-y" "@agentclientprotocol/codex-acp"))
-    ("Antigravity" :command ("agy" "acp")))
+    ("Antigravity" :command ("agy" "acp"))
+    ;; `--leader` joins the grok process that already runs on this
+    ;; machine, so a session it started (in a terminal, or from a phone)
+    ;; is listed and can be resumed here, and both see the same turns.
+    ("Grok" :command ("grok" "agent" "--leader" "stdio")))
   "The ACP agents that `emagent' can start.
 Each entry is (NAME . PLIST).  PLIST has `:command', a list of
 strings, and optionally `:environment', either a list of
