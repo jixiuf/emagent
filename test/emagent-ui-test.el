@@ -1399,6 +1399,94 @@ closing the menu leaves its key map behind; the binding undoes that."
         (emagent-test--render chat)
         (should (> calls 0))))))
 
+(defun emagent-ui-test--ready (caps)
+  "Return a plist (:connection :rpc :wire) on a fake transport that advertised CAPS."
+  (let* ((pair (emagent-test-rpc))
+         (rpc (car pair))
+         (connection (emagent-acp-connect :rpc rpc :name "fake")))
+    (emagent-test-feed rpc (list :jsonrpc "2.0" :id 0
+                                 :result (list :protocolVersion 1
+                                               :agentCapabilities caps)))
+    (list :connection connection :rpc rpc :wire (cdr pair))))
+
+(defmacro emagent-ui-test--with-view (caps attach &rest body)
+  "Run BODY with a view on a fake agent that advertised CAPS.
+`test', `wire' and `view' are bound, and the view's buffer is killed
+afterwards, so another test's chat keeps its own name.  ATTACH goes
+to `emagent--start-session'."
+  (declare (indent 2))
+  `(let* ((test (emagent-ui-test--ready ,caps))
+          (wire (plist-get test :wire))
+          (view (emagent--make-view (plist-get test :connection)
+                                    (make-temp-file "emagent-attach" t))))
+     (unwind-protect
+         (progn (emagent--start-session view ,attach) ,@body)
+       (when (buffer-live-p (emagent--view-buffer view))
+         (kill-buffer (emagent--view-buffer view))))))
+
+(defun emagent-ui-test--reply-last (test result)
+  "Answer the last request sent on the wire of TEST with RESULT."
+  (emagent-test-feed (plist-get test :rpc)
+                     (list :jsonrpc "2.0"
+                           :id (plist-get (emagent-test-wire-last
+                                           (plist-get test :wire))
+                                          :id)
+                           :result result)))
+
+(ert-deftest emagent-attach-picks-the-session-updated-last ()
+  "The most recent session of the directory wins; others are left out."
+  (let ((sessions (list (list :sessionId "old" :cwd "/p/"
+                              :updatedAt "2026-01-01T00:00:00Z")
+                        (list :sessionId "new" :cwd "/p/"
+                              :updatedAt "2026-02-01T00:00:00Z")
+                        (list :sessionId "elsewhere" :cwd "/q/"
+                              :updatedAt "2026-03-01T00:00:00Z"))))
+    (should (equal "new" (plist-get (emagent--most-recent-session sessions "/p/")
+                                    :sessionId)))
+    (should-not (emagent--most-recent-session sessions "/nowhere/"))))
+
+(ert-deftest emagent-attach-loads-the-most-recent-session ()
+  "A chat continues the directory's newest session when the agent lists one."
+  (emagent-ui-test--with-view '(:loadSession t :sessionCapabilities (:list nil)) t
+    (should (equal "session/list" (plist-get (emagent-test-wire-last wire) :method)))
+    (emagent-ui-test--reply-last
+     test (list :sessions (vector (list :sessionId "s7"
+                                        :cwd (expand-file-name
+                                              (emagent--view-directory view))
+                                        :title "Earlier work"))))
+    (let ((load (emagent-test-wire-last wire)))
+      (should (equal "session/load" (plist-get load :method)))
+      (should (equal "s7" (plist-get (plist-get load :params) :sessionId))))
+    (emagent-ui-test--reply-last test (list :sessionId "s7"))
+    (should (equal "s7" (emagent-acp-session-id (emagent--view-session view))))))
+
+(ert-deftest emagent-attach-starts-new-when-nothing-is-listed ()
+  "An empty listing gives the chat a new session."
+  (emagent-ui-test--with-view '(:loadSession t :sessionCapabilities (:list nil)) t
+    (should (equal "session/list" (plist-get (emagent-test-wire-last wire) :method)))
+    (emagent-ui-test--reply-last test (list :sessions []))
+    (should (equal "session/new" (plist-get (emagent-test-wire-last wire) :method)))))
+
+(ert-deftest emagent-attach-without-list-starts-new-session ()
+  "An agent that cannot list sessions starts a new one without asking."
+  (emagent-ui-test--with-view '(:loadSession t) t
+    (should (equal "session/new" (plist-get (emagent-test-wire-last wire) :method)))))
+
+(ert-deftest emagent-attach-falls-back-to-a-new-session ()
+  "A session that fails to load leaves the chat with a new one."
+  (emagent-ui-test--with-view '(:loadSession t :sessionCapabilities (:list nil)) t
+    (emagent-ui-test--reply-last
+     test (list :sessions (vector (list :sessionId "busy"
+                                        :cwd (expand-file-name
+                                              (emagent--view-directory view))))))
+    (should (equal "session/load" (plist-get (emagent-test-wire-last wire) :method)))
+    (emagent-test-feed
+     (plist-get test :rpc)
+     (list :jsonrpc "2.0"
+           :id (plist-get (emagent-test-wire-last wire) :id)
+           :error (list :code -32000 :message "Session is busy")))
+    (should (equal "session/new" (plist-get (emagent-test-wire-last wire) :method)))))
+
 (provide 'emagent-ui-test)
 
 ;;; emagent-ui-test.el ends here

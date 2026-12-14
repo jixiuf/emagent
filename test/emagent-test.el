@@ -736,9 +736,9 @@ The new chat was never shown, so it is killed and the reason is echoed."
           (should (eq (emagent "fake" dir) view))
           (should-not started)
           (emagent "fake" dir t)
-          (should (equal started (list "fake" dir :new-process nil)))
+          (should (equal started (list "fake" dir :new-process nil :attach nil)))
           (emagent "fake" dir 'process)
-          (should (equal started (list "fake" dir :new-process t))))))))
+          (should (equal started (list "fake" dir :new-process t :attach nil))))))))
 
 (ert-deftest emagent-buffer-name-is-project-and-agent ()
   "A chat buffer is named after its directory and its agent."

@@ -2218,6 +2218,76 @@ its start callback, so its exit is cleanup rather than news."
   (format "%s%s" (or (plist-get err :message) err)
           (if (plist-get err :code) (format " (%s)" (plist-get err :code)) "")))
 
+(defun emagent--start-session (view attach)
+  "Attach VIEW to the directory's most recent session, or start one.
+ATTACH non-nil asks the agent for its sessions first.  An agent that
+cannot list, lists nothing, or fails to load one starts a new
+session."
+  (let ((connection (emagent--view-connection view))
+        (directory (emagent--view-directory view)))
+    (if (not (and attach
+                  (emagent-acp-agent-capability
+                   connection :sessionCapabilities :list)))
+        (emagent--new-session view)
+      (emagent-acp-session-list
+       connection :cwd directory
+       :on-success (lambda (sessions _cursor)
+                     (if-let* ((info (emagent--most-recent-session
+                                      sessions directory)))
+                         (emagent--attach-saved-session view info)
+                       (emagent--new-session view)))
+       :on-error (lambda (_err) (emagent--new-session view))))))
+
+(defun emagent--most-recent-session (sessions directory)
+  "Return the SessionInfo of SESSIONS updated last in DIRECTORY.
+A session whose `cwd' names another directory, or that has no id, is
+left out.  Sessions without `updatedAt' keep the agent's order, the
+first one winning."
+  (let* ((dir (directory-file-name (expand-file-name directory)))
+         (best nil)
+         (best-at ""))
+    (dolist (info sessions best)
+      (let ((cwd (plist-get info :cwd))
+            (at (or (plist-get info :updatedAt) "")))
+        (when (and (plist-get info :sessionId)
+                   (or (null cwd)
+                       (equal (directory-file-name
+                               (expand-file-name cwd))
+                              dir))
+                   (or (null best) (string> at best-at)))
+          (setq best info
+                best-at at))))))
+
+(defun emagent--attach-saved-session (view info)
+  "Load or resume the session of INFO for VIEW, else start a new one.
+The title the agent listed is kept until an update replaces it.  A
+failed load starts a new session, so a stale or busy one never leaves
+the chat unusable."
+  (let* ((connection (emagent--view-connection view))
+         (id (plist-get info :sessionId))
+         (directory (or (plist-get info :cwd) (emagent--view-directory view)))
+         (load (emagent-acp-agent-capability connection :loadSession))
+         (title (emagent-acp-json-value (plist-get info :title)))
+         (attach (lambda (session)
+                   (when (and (stringp title) (not (string-empty-p title))
+                              (not (emagent-acp-session-title session)))
+                     (setf (emagent-acp-session-title session) title))
+                   (emagent--attach view session)
+                   (emagent--run-on-session view))))
+    (apply (if load #'emagent-acp-session-load #'emagent-acp-session-resume)
+           connection id directory
+           :on-success (lambda (session)
+                         (unless load (funcall attach session)))
+           :on-error (lambda (_err) (emagent--new-session view))
+           (when load (list :on-subscribe attach)))))
+
+(defun emagent--run-on-session (view)
+  "Call the `emagent--on-session' function of the buffer of VIEW, if any."
+  (let ((buffer (emagent--view-buffer view)))
+    (when (buffer-live-p buffer)
+      (when-let* ((function (buffer-local-value 'emagent--on-session buffer)))
+        (funcall function view)))))
+
 (defun emagent--new-session (view &optional authenticated)
   "Create a session for VIEW on its connection, then attach it.
 Ask for an advertised auth method when the agent needs it, unless
@@ -2235,8 +2305,7 @@ view's buffer go to `emagent-acp-session-new'.  Then call
                          (emagent-acp-session-close session)
                        (emagent--plist-put session :emagent-created t)
                        (emagent--attach view session)
-                       (when-let* ((function (buffer-local-value 'emagent--on-session buffer)))
-                         (funcall function view)))))
+                       (emagent--run-on-session view))))
      :on-error
      (lambda (err)
        (if (and (eql (plist-get err :code) emagent-acp-rpc-error-auth-required)
@@ -2268,6 +2337,18 @@ view's buffer go to `emagent-acp-session-new'.  Then call
     default-directory))
 
 ;;;###autoload
+(defcustom emagent-attach-recent t
+  "Whether a new chat continues the directory's most recent session.
+When non-nil and the agent lists sessions (`session/list'), `emagent'
+loads the most recent session for the directory instead of starting
+an empty conversation.  The chat then continues what the user was
+doing, also when another client, such as a terminal or a phone,
+started that session.  An agent that lists nothing, or cannot list,
+gets a new session as before.  A prefix argument to `emagent' starts
+a new session too."
+  :type 'boolean
+  :group 'emagent)
+
 (defun emagent (agent directory &optional new)
   "Show the chat with AGENT about DIRECTORY, or start one.
 DIRECTORY defaults to the project root.  An open chat with AGENT
@@ -2283,7 +2364,9 @@ is then `process', else t for a new chat."
          (cond ((equal current-prefix-arg '(16)) 'process)
                (current-prefix-arg t))))
   (let ((view (or (and (not new) (emagent--find-view agent directory))
-                  (emagent-start agent directory :new-process (eq new 'process)))))
+                  (emagent-start agent directory
+                                 :new-process (eq new 'process)
+                                 :attach (and emagent-attach-recent (not new))))))
     (pop-to-buffer (emagent--view-buffer view))
     (goto-char (point-max))
     view))
@@ -2347,20 +2430,21 @@ NEW-PROCESS always starts one."
 
 ;;;###autoload
 (cl-defun emagent-start (agent directory &key new-process buffer-name on-session
-                                session-options)
+                                session-options attach)
   "Start a chat view on a new session of AGENT in DIRECTORY; return the view.
 The buffer is not shown.  NEW-PROCESS starts a new agent process.
 BUFFER-NAME names the buffer.  ON-SESSION is called with the view
 when the session is ready.  SESSION-OPTIONS are more keys for
 `emagent-acp-session-new', or a function of the connection that
-returns them."
+returns them.  With ATTACH, continue the directory's most recent
+session when the agent lists sessions, else start a new one."
   (let* ((connection (emagent--connection-for agent directory new-process))
          (view (emagent--make-view connection directory buffer-name)))
     (with-current-buffer (emagent--view-buffer view)
       (setq emagent--on-session on-session
             emagent--session-options session-options))
     (emagent--when-ready connection
-                         (lambda () (emagent--new-session view))
+                         (lambda () (emagent--start-session view attach))
                          (lambda (err)
                            (emagent--note view (format "Agent failed: %s"
                                                        (emagent--error-text err)))))

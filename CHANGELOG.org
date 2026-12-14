@@ -4,6 +4,12 @@ Notable changes to ~emagent~ and ~emagent-acp-client~.
 
 * 2026-12-14
 
+- ~emagent~ now continues the directory's most recent session when the agent
+  lists sessions, so opening a chat shows the conversation the user was
+  already having, also one a terminal or a phone started.  A prefix argument
+  still starts a new session, and an agent that lists nothing, cannot list,
+  or fails to load the session gets a new one as before.  Set
+  ~emagent-attach-recent~ to nil to always start a new session.
 - Add ~emagent-handoff~ (=h= in the chat menu and in ~emagent-command-map~)
   to hand a conversation over to another agent in the same directory.
   Choose an idle chat of the directory, or a new session of any agent in
