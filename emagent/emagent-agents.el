@@ -23,7 +23,8 @@
     ;; `--leader` joins the grok process that already runs on this
     ;; machine, so a session it started (in a terminal, or from a phone)
     ;; is listed and can be resumed here, and both see the same turns.
-    ("Grok" :command ("grok" "agent" "--leader" "stdio")))
+    ("Grok" :command ("grok" "agent" "--leader" "stdio")
+            :resume-command ("grok" "--resume")))
   "The ACP agents that `emagent' can start.
 Each entry is (NAME . PLIST).  PLIST has `:command', a list of
 strings, and optionally `:environment', either a list of
@@ -31,9 +32,13 @@ strings, and optionally `:environment', either a list of
 function of no arguments that returns that list.  The function is
 called each time the agent starts, so a value that Emacs has to
 read on demand, such as an API key in `auth-source', need not be
-stored here."
+stored here.  `:resume-command' is a command that opens a given
+session in the agent's own terminal with the session id appended;
+when set, `emagent-mirror-sessions' can show a chat's session in a
+herdr-core terminal, so a terminal client such as a phone sees it."
   :type '(alist :key-type (string :tag "Name")
                 :value-type (plist :options ((:command (repeat string))
+                                             (:resume-command (repeat string))
                                              (:environment (choice (repeat string)
                                                                   function)))))
   :group 'emagent)

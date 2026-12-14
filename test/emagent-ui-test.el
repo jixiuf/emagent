@@ -1487,6 +1487,58 @@ to `emagent--start-session'."
            :error (list :code -32000 :message "Session is busy")))
     (should (equal "session/new" (plist-get (emagent-test-wire-last wire) :method)))))
 
+(ert-deftest emagent-mirror-session-opens-a-core-terminal ()
+  "A new chat asks herdr-core to show its session in a terminal."
+  (emagent-test-with-chat chat
+    (let ((calls nil))
+      (cl-letf (((symbol-function 'executable-find)
+                 (lambda (name) (and (equal name "hc") "/usr/bin/hc")))
+                ((symbol-function 'emagent-agent)
+                 (lambda (name)
+                   (when (equal name "fake")
+                     '(:command ("x") :resume-command ("grok" "--resume")))))
+                ((symbol-function 'call-process)
+                 (lambda (_program _infile _destination _display &rest args)
+                   (setq calls args)
+                   0)))
+        (emagent--mirror-session (emagent-test-chat-session chat))
+        (should (equal (seq-take calls 5)
+                       '("run" "--bg" "--json" "--name" "fake-s1")))
+        (should (member "--cwd" calls))
+        (should (member "grok" calls))
+        (should (member "--resume" calls))
+        (should (equal (car (last calls)) "s1"))))))
+
+(ert-deftest emagent-mirror-session-needs-a-resume-command ()
+  "An agent without `:resume-command' opens no terminal."
+  (emagent-test-with-chat chat
+    (let ((calls nil))
+      (cl-letf (((symbol-function 'executable-find)
+                 (lambda (_name) "/usr/bin/hc"))
+                ((symbol-function 'emagent-agent) (lambda (_name) '(:command ("x"))))
+                ((symbol-function 'call-process) (lambda (&rest _) (setq calls t))))
+        (emagent--mirror-session (emagent-test-chat-session chat))
+        (should-not calls)))))
+
+(ert-deftest emagent-mirror-session-honors-the-option ()
+  "`emagent-mirror-sessions' nil opens no terminal."
+  (emagent-test-with-chat chat
+    (let ((calls nil)
+          (emagent-mirror-sessions nil))
+      (cl-letf (((symbol-function 'executable-find)
+                 (lambda (_name) "/usr/bin/hc"))
+                ((symbol-function 'emagent-agent)
+                 (lambda (_name) '(:command ("x") :resume-command ("grok" "--resume"))))
+                ((symbol-function 'call-process) (lambda (&rest _) (setq calls t))))
+        (emagent--mirror-session (emagent-test-chat-session chat))
+        (should-not calls)))))
+
+(ert-deftest emagent-terminal-name-stays-within-herdr-core-limits ()
+  "Terminal names hold only the characters herdr-core accepts."
+  (let ((name (emagent--terminal-name "Grok/Agent" "01a27417-ff95-7d03")))
+    (should (<= (length name) 32))
+    (should (string-match-p "\\`[a-z0-9._-]+\\'" name))))
+
 (provide 'emagent-ui-test)
 
 ;;; emagent-ui-test.el ends here

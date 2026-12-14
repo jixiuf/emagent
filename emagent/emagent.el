@@ -2288,6 +2288,53 @@ the chat unusable."
       (when-let* ((function (buffer-local-value 'emagent--on-session buffer)))
         (funcall function view)))))
 
+(defcustom emagent-mirror-sessions t
+  "Whether a new chat opens its session in a herdr-core terminal.
+When non-nil, herdr-core's `hc' is installed, and the agent names a
+`:resume-command' in `emagent-agents', starting a chat creates a
+herdr-core terminal that runs that command for the new session.  A
+terminal client, such as a phone, then sees the conversation in its
+terminal list.  The terminal belongs to herdr-core, so it outlives
+Emacs and is closed from its own client."
+  :type 'boolean
+  :group 'emagent)
+
+(defun emagent--mirror-session (session)
+  "Open SESSION in a herdr-core terminal when the agent allows it.
+Does nothing unless `emagent-mirror-sessions' is non-nil, `hc' is
+installed, and the session's agent has a `:resume-command'.  A
+failure is ignored: the chat works without the terminal."
+  (when-let* ((emagent-mirror-sessions)
+              (hc (executable-find "hc"))
+              (connection (emagent-acp-session-connection session))
+              (agent (emagent-acp-connection-name connection))
+              (resume (plist-get (emagent-agent agent) :resume-command))
+              (id (emagent-acp-session-id session))
+              (directory (emagent-acp-session-cwd session)))
+    (ignore-errors
+      (apply #'call-process hc nil nil nil
+             (append (list "run" "--bg" "--json"
+                           "--name" (emagent--terminal-name agent id)
+                           "--cwd" directory
+                           "--no-parent" "--no-notify" "--")
+                     resume (list id))))))
+
+(defun emagent--terminal-name (agent id)
+  "Return a herdr-core terminal name for AGENT's session ID.
+The name holds only the characters herdr-core accepts, at most 32 of
+them."
+  (let ((clean (lambda (text)
+                 (replace-regexp-in-string
+                  "[^a-z0-9._-]" ""
+                  (downcase text)))))
+    (let* ((a (or (funcall clean agent) "emagent"))
+           (i (funcall clean id))
+           (room (max 0 (- 32 1 (length a))))
+           (tail (substring i 0 (min 8 (length i) room))))
+      (if (string-empty-p tail)
+          (substring a 0 (min 32 (length a)))
+        (concat a "-" tail)))))
+
 (defun emagent--new-session (view &optional authenticated)
   "Create a session for VIEW on its connection, then attach it.
 Ask for an advertised auth method when the agent needs it, unless
@@ -2305,6 +2352,7 @@ view's buffer go to `emagent-acp-session-new'.  Then call
                          (emagent-acp-session-close session)
                        (emagent--plist-put session :emagent-created t)
                        (emagent--attach view session)
+                       (emagent--mirror-session session)
                        (emagent--run-on-session view))))
      :on-error
      (lambda (err)
