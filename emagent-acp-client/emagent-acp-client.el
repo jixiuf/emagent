@@ -729,6 +729,14 @@ session and the error plist."
       (emagent-acp--notify session (list :type 'message-new :entry message
                                          :text (emagent-acp-message-text message)))
       (emagent-acp--notify session (list :type 'state)))
+    ;; An agent may echo this prompt back as `user_message_chunk'.
+    (setf (emagent-acp-session-echo session)
+          (let ((text (mapconcat (lambda (block)
+                                   (if (equal (plist-get block :type) "text")
+                                       (plist-get block :text)
+                                     ""))
+                                 blocks "")))
+            (and (not (string-empty-p text)) text)))
     (emagent-acp-rpc-request
      (emagent-acp-connection-rpc connection) "session/prompt"
      (list :sessionId (emagent-acp-session-id session) :prompt (vconcat blocks))
@@ -751,7 +759,8 @@ session and the error plist."
     (dolist (tool (emagent-acp-session-cancel-open-tools session))
       (emagent-acp--notify session (list :type 'tool-update :entry tool))))
   (setf (emagent-acp-session-stop-reason session) stop-reason
-        (emagent-acp-session-turn-usage session) usage)
+        (emagent-acp-session-turn-usage session) usage
+        (emagent-acp-session-echo session) nil)
   (unless (eq (emagent-acp-session-state session) 'closed)
     (setf (emagent-acp-session-state session) 'idle))
   (emagent-acp--notify session (list :type 'turn-end :stop-reason stop-reason)))

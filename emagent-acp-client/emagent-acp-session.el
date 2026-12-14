@@ -68,6 +68,8 @@
   (usage nil :documentation "Last usage_update plist (used, size, cost).")
   (turn-usage nil :documentation "Usage of the last PromptResponse.")
   (stop-reason nil :documentation "StopReason of the last turn.")
+  (echo nil :documentation "Text of our prompt still expected back as an
+echoed `user_message_chunk', or nil.")
   (pending-permissions nil
                        :documentation "Open permission requests (list of plists).")
   (subscribers nil :documentation "Functions (SESSION CHANGE) for views.")
@@ -115,21 +117,38 @@ Otherwise a new message starts.  Return (MESSAGE . NEW-P)."
 
 ;;;; The reducer
 
+(defun emagent-acp-session--echo-chunk (session text)
+  "Drop TEXT when it repeats SESSION's own prompt that the agent echoes.
+The prompt this client sent is in `emagent-acp-session-echo' as the
+text still expected.  Consume TEXT from it and return non-nil when
+TEXT was the echo."
+  (let ((echo (emagent-acp-session-echo session)))
+    (when (and echo (stringp text) (string-prefix-p text echo))
+      (let ((rest (substring echo (length text))))
+        (setf (emagent-acp-session-echo session)
+              (and (not (string-empty-p rest)) rest)))
+      t)))
+
 (defun emagent-acp-session--chunk (session role update)
-  "Apply a message chunk UPDATE with ROLE to SESSION."
+  "Apply a message chunk UPDATE with ROLE to SESSION.
+A `user' chunk that repeats the prompt this client just sent is
+dropped, so an agent that echoes the prompt back does not add a second
+message."
   (let* ((content (plist-get update :content))
-         (found (emagent-acp-session--message-for
-                 session role
-                 (emagent-acp-json-value (plist-get update :messageId))))
-         (message (car found))
          (text (and (equal (plist-get content :type) "text")
                     (plist-get content :text))))
-    (if (stringp text)
-        (push text (emagent-acp-message-chunks message))
-      (when content
-        (push content (emagent-acp-message-blocks message))))
-    (list :type (if (cdr found) 'message-new 'message-append)
-          :entry message :text text)))
+    (unless (and (eq role 'user)
+                 (emagent-acp-session--echo-chunk session text))
+      (let* ((found (emagent-acp-session--message-for
+                     session role
+                     (emagent-acp-json-value (plist-get update :messageId))))
+             (message (car found)))
+        (if (stringp text)
+            (push text (emagent-acp-message-chunks message))
+          (when content
+            (push content (emagent-acp-message-blocks message))))
+        (list :type (if (cdr found) 'message-new 'message-append)
+              :entry message :text text)))))
 
 (defun emagent-acp-session--patch-tool (tool update creating)
   "Patch TOOL with the fields of UPDATE.

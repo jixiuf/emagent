@@ -84,6 +84,16 @@ does not show.
 
 ** Known losses that we accept
 
+- *Grok echoes our own prompt back as ~user_message_chunk~.* When another
+  client shows the same leader session (for example the terminal that
+  emagent opens for a phone), Grok sends the prompt this client just
+  sent again as a ~session/update~ with ~user_message_chunk~ and no
+  ~messageId~, and the chat would show two "You" blocks.  The client
+  drops a user chunk whose text is a prefix of the prompt it just sent
+  (what is left is kept in ~emagent-acp-session-echo~ until the turn
+  ends), so the transcript keeps one message per turn.  A user message
+  from another client is still shown after the turn ends.
+
 - *Codex command output is not shown.* The agent still sees the output,
   and its reply text usually summarizes it. The tool entry shows the
   title, the command (from ~title~), and the status. We checked this with

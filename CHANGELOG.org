@@ -4,6 +4,11 @@ Notable changes to ~emagent~ and ~emagent-acp-client~.
 
 * 2026-12-14
 
+- Do not show a prompt twice when the agent echoes it back as
+  ~user_message_chunk~.  Grok does that while another client (such as
+  the terminal that emagent opens for a phone) shows the same session.
+  The client now drops a user chunk that repeats the prompt it just
+  sent, so the chat keeps one "You" message per turn.
 - Show a chat's session in a herdr-core terminal, optionally.  Loading
   ~emagent-herdr~ makes a chat's session visible in herdr-core
   terminals, so another client such as a phone sees the conversation
