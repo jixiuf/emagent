@@ -4,14 +4,15 @@ Notable changes to ~emagent~ and ~emagent-acp-client~.
 
 * 2026-12-14
 
-- A chat can show its session in a herdr-core terminal.  When `hc' is
-  installed and the agent names a `:resume-command' (Grok does),
-  attaching a chat to a session runs that command for it in a herdr-core
-  terminal unless a terminal already shows the session, so a terminal
-  client such as a phone sees the conversation in its terminal list.
-  The terminal belongs to herdr-core: it outlives Emacs, closing the
-  chat leaves it, and opening the chat again brings it back.  Set
-  ~emagent-mirror-sessions~ to nil to turn it off.
+- Show a chat's session in a herdr-core terminal, optionally.  Loading
+  ~emagent-herdr~ makes a chat's session visible in herdr-core
+  terminals, so another client such as a phone sees the conversation
+  in its terminal list.  It needs herdr-core's ~hc~ and an agent that
+  names a ~:resume-command~ in ~emagent-agents~ (Grok does).  A
+  session that a terminal already shows is not duplicated, and the
+  terminal emagent starts is closed when the last chat leaves the
+  session (~emagent-herdr-close-on-detach~).  Nothing in ~emagent~
+  itself depends on ~hc~.
 - ~emagent~ now continues the directory's most recent session when the agent
   lists sessions, so opening a chat shows the conversation the user was
   already having, also one a terminal or a phone started.  A prefix argument
