@@ -7,7 +7,8 @@ Notable changes to ~emagent~ and ~emagent-acp-client~.
 - Add Goose to the default agent registry, started as ~goose acp~.  Goose
   keeps its sessions in a shared store, so a session a terminal shows is
   listed in =C-c C-s= and can be resumed; ~:terminal~ opens it with
-  ~goose session --resume --session-id~ for herdr-core clients.
+  ~goose session --resume --history --session-id~ for herdr-core clients,
+  so the terminal shows the conversation so far.
 - Terminal names ~emagent-herdr~ starts now take the end of the session
   id instead of its start, so ids that share a prefix, such as Goose's
   date-prefixed ids, do not all get the same terminal name.
