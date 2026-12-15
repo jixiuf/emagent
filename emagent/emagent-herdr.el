@@ -9,7 +9,7 @@
 ;; a phone lists it and shows the conversation.
 ;;
 ;; It needs herdr-core's `hc' on `exec-path' and an agent that names a
-;; `:terminal' in `emagent-agents' (Grok does).  The terminal is started
+;; `:terminal' in `emagent-agents'.  The terminal is started
 ;; with `hc run' and named after the session, so a session that a
 ;; terminal already shows, such as one started on a phone, is left
 ;; alone.
@@ -246,7 +246,8 @@ TERMINAL may name `:sessions-file', a JSON file of objects with
 (defun emagent-herdr--terminal-name (agent id)
   "Return a herdr-core terminal name for AGENT's session ID.
 The name holds only the characters herdr-core accepts, at most 32 of
-them."
+them.  It takes the end of ID, so ids that share a prefix, such as
+Goose's date-prefixed ones, still get different names."
   (let ((clean (lambda (text)
                  (replace-regexp-in-string
                   "[^a-z0-9._-]" ""
@@ -254,7 +255,7 @@ them."
     (let* ((a (or (funcall clean agent) "emagent"))
            (i (funcall clean id))
            (room (max 0 (- 32 1 (length a))))
-           (tail (substring i 0 (min 8 (length i) room))))
+           (tail (substring i (max 0 (- (length i) (min 8 (length i) room))))))
       (if (string-empty-p tail)
           (substring a 0 (min 32 (length a)))
         (concat a "-" tail)))))

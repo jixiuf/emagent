@@ -298,6 +298,15 @@ it is a string and the destination is t.  Calls go to
     (should (<= (length name) 32))
     (should (string-match-p "\\`[a-z0-9._-]+\\'" name))))
 
+(ert-deftest emagent-herdr-terminal-name-keeps-prefix-sharing-ids-apart ()
+  "Session ids that share a prefix get different terminal names.
+Goose ids start with their date, so a prefix would name every session
+of a day the same."
+  (let ((one (emagent-herdr--terminal-name "goose" "20261215_23"))
+        (two (emagent-herdr--terminal-name "goose" "20261215_24")))
+    (should-not (equal one two))
+    (should (string-prefix-p "goose-" one))))
+
 (provide 'emagent-herdr-test)
 
 ;;; emagent-herdr-test.el ends here

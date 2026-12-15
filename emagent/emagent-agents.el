@@ -25,7 +25,12 @@
     ;; is listed and can be resumed here, and both see the same turns.
     ("Grok" :command ("grok" "agent" "--leader" "stdio")
             :terminal (:command ("grok" "--resume")
-                       :sessions-file "~/.grok/active_sessions.json")))
+                       :sessions-file "~/.grok/active_sessions.json"))
+    ;; `goose acp' shares the session store with `goose session', so a
+    ;; session a terminal shows is listed here and can be resumed.  Goose
+    ;; has no file of the sessions its terminals have open.
+    ("Goose" :command ("goose" "acp")
+             :terminal (:command ("goose" "session" "--resume" "--session-id"))))
   "The ACP agents that `emagent' can start.
 Each entry is (NAME . PLIST).  PLIST has `:command', a list of
 strings, and optionally `:environment', either a list of
