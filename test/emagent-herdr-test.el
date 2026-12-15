@@ -298,6 +298,16 @@ it is a string and the destination is t.  Calls go to
     (should (<= (length name) 32))
     (should (string-match-p "\\`[a-z0-9._-]+\\'" name))))
 
+(ert-deftest emagent-herdr-goose-uses-leader-and-attach-terminal ()
+  "The default Goose entry joins the leader and attaches its terminal."
+  (let* ((entry (assoc "Goose" emagent-agents))
+         (terminal (plist-get (cdr entry) :terminal)))
+    (should entry)
+    (should (equal (plist-get (cdr entry) :command)
+                   '("goose" "acp" "--leader")))
+    (should (equal (plist-get terminal :command)
+                   '("goose" "session" "--resume" "--attach" "--session-id")))))
+
 (ert-deftest emagent-herdr-terminal-name-keeps-prefix-sharing-ids-apart ()
   "Session ids that share a prefix get different terminal names.
 Goose ids start with their date, so a prefix would name every session

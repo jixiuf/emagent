@@ -26,11 +26,13 @@
     ("Grok" :command ("grok" "agent" "--leader" "stdio")
             :terminal (:command ("grok" "--resume")
                        :sessions-file "~/.grok/active_sessions.json"))
-    ;; `goose acp' shares the session store with `goose session', so a
-    ;; session a terminal shows is listed here and can be resumed.  Goose
-    ;; has no file of the sessions its terminals have open.
-    ("Goose" :command ("goose" "acp")
-             :terminal (:command ("goose" "session" "--resume" "--history"
+    ;; `--leader' joins the local goose leader process, so a session
+    ;; started in a herdr-core terminal and one started here are the same
+    ;; live conversation.  Goose has no file of the sessions its
+    ;; terminals have open; `--attach' opens the live session in a
+    ;; terminal as another ACP client.
+    ("Goose" :command ("goose" "acp" "--leader")
+             :terminal (:command ("goose" "session" "--resume" "--attach"
                                   "--session-id"))))
   "The ACP agents that `emagent' can start.
 Each entry is (NAME . PLIST).  PLIST has `:command', a list of
