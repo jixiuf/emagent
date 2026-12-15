@@ -21,11 +21,16 @@
 
 (require 'cl-lib)
 (require 'emagent-acp-json)
+(require 'emagent-acp-path)
 (require 'emagent-acp-rpc)
 (require 'emagent-acp-session)
 (require 'emagent-acp-fs)
 
 (declare-function emagent-acp-connection-sessions "emagent-acp-client")
+
+(defvar tramp-ssh-controlmaster-options)
+(defvar tramp-use-ssh-controlmaster-options)
+(defvar tramp-use-connection-share)
 
 (defcustom emagent-acp-terminal-default-limit (* 1024 1024)
   "Output byte limit for a terminal that does not set `outputByteLimit'."
@@ -50,6 +55,9 @@ non-nil to allow."
                (:copier nil))
   "One client terminal."
   (id nil) (session nil) (process nil)
+  (remote nil :documentation "TRAMP prefix of the host, or nil when local.")
+  (directory nil :documentation "Working directory of the process.")
+  (remote-pid nil :documentation "PID of the process on the remote host.")
   (chunks nil :documentation "Output (TEXT . BYTES) conses, newest first.")
   (bytes 0 :documentation "UTF-8 bytes in CHUNKS.")
   (limit nil :documentation "Maximum bytes to keep.")
@@ -164,10 +172,13 @@ TEXT is nil when the terminal has finished."
 (defun emagent-acp-terminal-create (session params)
   "Serve `terminal/create' PARAMS for SESSION.
 Return (:result RESULT) or (:error ERROR)."
-  (let* ((program (plist-get params :command))
+  (let* ((remote (emagent-acp-session-remote session))
+         (program (plist-get params :command))
          (args (append (emagent-acp-json-value (plist-get params :args)) nil))
-         (cwd (or (emagent-acp-json-value (plist-get params :cwd))
-                  (emagent-acp-session-cwd session)))
+         (cwd (emagent-acp-path-emacs
+               remote
+               (or (emagent-acp-json-value (plist-get params :cwd))
+                   (emagent-acp-session-cwd session))))
          (limit (or (emagent-acp-json-value (plist-get params :outputByteLimit))
                     emagent-acp-terminal-default-limit))
          (command (cons program args)))
@@ -182,28 +193,46 @@ Return (:result RESULT) or (:error ERROR)."
      (t
       (let* ((id (format "term-%d" (cl-incf emagent-acp-terminal--counter)))
              (terminal (emagent-acp-terminal--make
-                        :id id :session session :limit limit))
+                        :id id :session session :limit limit
+                        :remote remote :directory cwd))
              (default-directory (file-name-as-directory cwd))
              (process-environment
               (append (emagent-acp-terminal--env
                        (emagent-acp-json-value (plist-get params :env)))
-                      process-environment)))
-        (setf (emagent-acp-terminal-process terminal)
-              (make-process
-               :name (format "emagent-acp-%s" id)
-               ;; A shell would parse a string command; ACP gives
-               ;; argv, but agents often send a whole command line.
-               :command (if args command
-                          (list shell-file-name shell-command-switch program))
-               :connection-type 'pipe
-               :coding 'utf-8-unix
-               :noquery t
-               :filter (lambda (_p text) (emagent-acp-terminal--append terminal text))
-               :sentinel (lambda (p _event)
-                           (unless (process-live-p p)
-                             (emagent-acp-terminal--finished terminal)))))
+                      process-environment))
+             process)
+        (setf process (emagent-acp-terminal--start-process terminal program args
+                                                             command id remote))
+        (setf (emagent-acp-terminal-process terminal) process
+              (emagent-acp-terminal-remote-pid terminal)
+              (and remote (process-get process 'remote-pid)))
         (puthash id terminal emagent-acp-terminal--table)
         (list :result (list :terminalId id)))))))
+
+(defun emagent-acp-terminal--start-process (terminal program args command id remote)
+  "Start the process of TERMINAL for PROGRAM, ARGS, COMMAND, ID and REMOTE.
+PROGRAM is the command string, ARGS its argument list, and COMMAND the
+whole command list.  ID names the process.  REMOTE is the TRAMP
+prefix of the host, or nil for a local process."
+  (let ((tramp-use-connection-share 'suppress)
+        (tramp-use-ssh-controlmaster-options 'suppress)
+        (tramp-ssh-controlmaster-options "-o ControlMaster=no -o ControlPath=none"))
+    (make-process
+     :name (format "emagent-acp-%s" id)
+     ;; A shell would parse a string command; ACP gives argv, but
+     ;; agents often send a whole command line.
+     :command (if args command
+                (if remote
+                    (list "sh" "-c" program)
+                  (list shell-file-name shell-command-switch program)))
+     :connection-type 'pipe
+     :coding 'utf-8-unix
+     :noquery t
+     :file-handler t
+     :filter (lambda (_p text) (emagent-acp-terminal--append terminal text))
+     :sentinel (lambda (p _event)
+                 (unless (process-live-p p)
+                   (emagent-acp-terminal--finished terminal))))))
 
 (defun emagent-acp-terminal--live (session params)
   "Return the terminal of PARAMS that belongs to SESSION, or nil.
@@ -223,8 +252,14 @@ A released terminal is not live."
   "Kill the process of TERMINAL when it is live."
   (let ((process (emagent-acp-terminal-process terminal)))
     (when (process-live-p process)
-      (ignore-errors (signal-process (- (process-id process)) 'SIGTERM))
-      (ignore-errors (kill-process process)))))
+      (if (emagent-acp-terminal-remote terminal)
+          (let ((pid (emagent-acp-terminal-remote-pid terminal)))
+            (when pid
+              (emagent-acp-path--kill-remote
+               (emagent-acp-terminal-directory terminal) pid 'SIGTERM))
+            (ignore-errors (delete-process process)))
+        (ignore-errors (signal-process (- (process-id process)) 'SIGTERM))
+        (ignore-errors (kill-process process))))))
 
 (defun emagent-acp-terminal--serve (terminal method reply)
   "Serve METHOD, other than `terminal/create', on TERMINAL through REPLY."

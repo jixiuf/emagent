@@ -35,6 +35,7 @@
 (require 'org)
 (declare-function vc-dir "vc-dir")
 (require 'emagent)
+(require 'emagent-acp-path)
 (require 'emagent-org)
 
 (defcustom emagent-side-panes-display-alist
@@ -109,19 +110,46 @@ An existing buffer with unsent edits is kept as it is."
     (when (eql 0 (apply #'process-file "git" nil (list t nil) nil args))
       (buffer-string))))
 
+(defun emagent-review--temp-index (remote)
+  "Return a fresh temporary index path on the host of REMOTE.
+REMOTE is the TRAMP prefix, or nil for the local host."
+  (let ((local (make-temp-file "emagent-index-")))
+    (delete-file local)
+    (if remote
+        (emagent-acp-path-emacs remote
+                                (concat "/tmp/" (file-name-nondirectory local)))
+      local)))
+
+(defun emagent-review--host-path (remote path)
+  "Return PATH translated to an Emacs file name on the host of REMOTE."
+  (if remote
+      (emagent-acp-path-emacs remote path)
+    (expand-file-name path)))
+
 (defun emagent-git-diff (directory)
   "Return the Git diff of the working tree of DIRECTORY, or nil.
 Untracked files that Git does not ignore are included as new files.
 The diff is made with a copy of the index, so the real index of the
-repository does not change.  Return nil outside a Git working tree."
-  (let* ((default-directory (file-name-as-directory directory))
+repository does not change.  DIRECTORY may be a TRAMP file name; Git
+then runs on the remote host and the temporary index is there too.
+Return nil outside a Git working tree."
+  (let* ((remote (file-remote-p directory))
+         (default-directory (file-name-as-directory directory))
          (root (emagent-review--git "rev-parse" "--show-toplevel")))
     (when root
-      (let* ((default-directory (file-name-as-directory (string-trim root)))
-             (git-dir (expand-file-name (string-trim (emagent-review--git "rev-parse" "--git-dir"))))
+      (let* ((root (if remote
+                       (emagent-acp-path-emacs remote (string-trim root))
+                     (string-trim root)))
+             (default-directory (file-name-as-directory root))
+             (git-dir-name (string-trim (emagent-review--git "rev-parse" "--git-dir")))
+             (git-dir (if (file-name-absolute-p git-dir-name)
+                          (emagent-review--host-path remote git-dir-name)
+                        (expand-file-name git-dir-name default-directory)))
              (index (expand-file-name "index" git-dir))
-             (temp (make-temp-file "emagent-index-"))
-             (process-environment (cons (concat "GIT_INDEX_FILE=" temp) process-environment)))
+             (temp (emagent-review--temp-index remote))
+             (index-file (or (emagent-acp-path-agent remote temp) temp))
+             (process-environment (cons (concat "GIT_INDEX_FILE=" index-file)
+                                        process-environment)))
         (unwind-protect
             (progn
               (if (file-exists-p index)
@@ -129,7 +157,7 @@ repository does not change.  Return nil outside a Git working tree."
                   ;; catch a change made in the same second as the commit.
                   (copy-file index temp t t)
                 ;; Git rejects an empty index file; let it make one.
-                (delete-file temp))
+                (when (file-exists-p temp) (delete-file temp)))
               (when (emagent-review--git "add" "-u" ".")
                 (let ((tracked (or (emagent-review--git "diff" "--cached" "--no-ext-diff"
                                                         "--no-color")

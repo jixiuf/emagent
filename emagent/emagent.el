@@ -37,6 +37,7 @@
 (require 'url-util)
 (require 'emagent-acp-client)
 (require 'emagent-acp-fs)
+(require 'emagent-acp-path)
 (require 'emagent-acp-terminal)
 (require 'emagent-agents)
 (require 'emagent-org)
@@ -297,6 +298,7 @@ connection through the view of their buffer.")
                (:copier nil))
   "One chat buffer that shows one session."
   (buffer nil) (connection nil) (session nil) (directory nil)
+  (true-directory-cache nil :documentation "Cache of (DIRECTORY . TRUENAME).")
   (subscriber nil :documentation "The function given to the session.")
   (output nil :documentation "Marker at the end of the transcript.
 The input area of the prompt follows it, up to the end of the buffer.")
@@ -1070,6 +1072,21 @@ the first.  A button shows all."
                 (buffer-string)))
             json)))))
 
+(defun emagent--view-directory-truename (view)
+  "Return the true name of the directory of VIEW.
+The result is cached in VIEW, because a rendered location calls this
+and a remote `file-truename' would ask the host every time."
+  (let ((directory (emagent--view-directory view)))
+    (when directory
+      (let ((cache (emagent--view-true-directory-cache view)))
+        (if (and cache (equal (car cache) directory))
+            (cdr cache)
+          (let ((true (or (ignore-errors (file-truename directory))
+                          directory)))
+            (setf (emagent--view-true-directory-cache view)
+                  (cons directory true))
+            true))))))
+
 (defun emagent--relative (view path)
   "Return PATH relative to the directory of VIEW when it is inside.
 The directory is also compared by its true name, because agents may
@@ -1079,7 +1096,7 @@ report resolved paths."
              (seq-some (lambda (root)
                          (and (string-prefix-p (file-name-as-directory root) path)
                               (file-relative-name path root)))
-                       (list directory (file-truename directory))))
+                       (list directory (emagent--view-directory-truename view))))
         path)))
 
 (defun emagent--location-text (view location)
@@ -2529,12 +2546,17 @@ With FORCE, always ask, with the default agent as the default."
 
 (defun emagent--connection-for (agent directory &optional new-process)
   "Return a live connection to AGENT, or start one in DIRECTORY.
-NEW-PROCESS always starts one."
-  (or (and (not new-process)
-           (seq-find (lambda (c) (and (equal (emagent-acp-connection-name c) agent)
-                                      (emagent-acp-connection-live-p c)))
-                     emagent--connections))
-      (emagent--connect agent directory)))
+A connection is reused only for the same host, so a chat in a TRAMP
+directory never talks to a local agent process.  NEW-PROCESS always
+starts one."
+  (let ((remote (emagent-acp-path-remote (expand-file-name directory))))
+    (or (and (not new-process)
+             (seq-find (lambda (c)
+                         (and (equal (emagent-acp-connection-name c) agent)
+                              (equal (emagent-acp-connection-remote c) remote)
+                              (emagent-acp-connection-live-p c)))
+                       emagent--connections))
+        (emagent--connect agent directory))))
 
 ;;;###autoload
 (cl-defun emagent-start (agent directory &key new-process buffer-name on-session
@@ -2756,16 +2778,29 @@ Else note REASON in the chat."
 (defun emagent--attachment-block (connection item)
   "Return the ContentBlock for the attachment ITEM on CONNECTION.
 Binary files use resource links.  Embed text when CONNECTION supports
-embedded context, otherwise link files and quote regions."
-  (let ((file (plist-get item :file)))
+embedded context, otherwise link files and quote regions.  A local
+file for a remote agent is quoted as text when the agent cannot take
+it inline, because a link to a local path would not exist on its host."
+  (let* ((file (plist-get item :file))
+         (remote (emagent-acp-connection-remote connection))
+         (local-only (and file
+                          (not (emagent-acp-path-on-host-p
+                                remote (expand-file-name file)))))
+         (embedded (emagent-acp-agent-capability
+                    connection :promptCapabilities :embeddedContext)))
     (cond
      (file
-      (emagent-acp-file-block
-       connection file
-       (when (and (emagent-acp-agent-capability connection :promptCapabilities :embeddedContext)
-                  (not (emagent--binary-file-p file)))
-         (emagent--file-text file))))
-     ((emagent-acp-agent-capability connection :promptCapabilities :embeddedContext)
+      (if (and local-only (not embedded)
+               (not (emagent-acp-image-mime-type file))
+               (not (emagent--binary-file-p file)))
+          (emagent-acp-text-block
+           (format "%s:\n%s" (abbreviate-file-name file)
+                   (emagent--fence (emagent--file-text file))))
+        (emagent-acp-file-block
+         connection file
+         (when (and embedded (not (emagent--binary-file-p file)))
+           (emagent--file-text file)))))
+     (embedded
       (emagent-acp-resource-block (plist-get item :uri) (plist-get item :text)))
      (t (emagent-acp-text-block
          (format "%s:\n%s" (plist-get item :label)

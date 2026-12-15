@@ -2,6 +2,21 @@
 
 Notable changes to ~emagent~ and ~emagent-acp-client~.
 
+* 2026-12-16
+
+- Support agents on a remote host through TRAMP.  When the directory of a
+  chat is a TRAMP file name such as ~/ssh:host:/work~, emagent starts the
+  agent process and its terminal commands on that host.  Session
+  lifecycle paths, tool call locations, ~fs/*~ requests, resource links
+  and git diffs translate between TRAMP file names and the paths the
+  agent sees.  Remote processes are stopped with a remote ~kill~, and
+  remote stderr is read through a FIFO instead of TRAMP's stderr buffer.
+  Connections are reused only for the same host, and a local attachment
+  for a remote agent is quoted as text when it cannot be embedded.
+- Tests for path translation and the remote transport run offline;
+  integration tests over a real TRAMP connection are opt-in through
+  ~EMAGENT_TRAMP_PARENT~.
+
 * 2026-12-15
 
 - Add an optional ~emagent-herdr-mode~ integration: with herdr-core's

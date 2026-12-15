@@ -24,6 +24,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'emagent-acp-json)
+(require 'emagent-acp-path)
 (require 'emagent-acp-rpc)
 (require 'emagent-acp-session)
 
@@ -58,24 +59,52 @@ allow.  It may block; it runs from a timer, not the process filter."
                            "outside the session roots"
                          "a file that controls execution"))))
 
-(defun emagent-acp-fs-inside-roots-p (path roots)
+(defun emagent-acp-fs--true-name (path)
+  "Return the true name of PATH, or an expanded PATH on an error."
+  (or (ignore-errors (file-truename path))
+      (and (stringp path) (expand-file-name path))))
+
+(defun emagent-acp-fs-inside-roots-p (path roots &optional truename)
   "Return non-nil when the absolute PATH is inside one of ROOTS.
 Symbolic links are resolved on both sides, so a link cannot leave
-the roots."
-  (let ((true (file-truename path)))
+the roots.  TRUENAME, when non-nil, is the resolved PATH."
+  (let ((true (or truename (emagent-acp-fs--true-name path))))
     (seq-some (lambda (root)
-                (let ((root (file-name-as-directory (file-truename root))))
+                (let ((root (file-name-as-directory
+                             (emagent-acp-fs--true-name root))))
                   (or (string-prefix-p root true)
                       (equal (file-name-as-directory true) root))))
               roots)))
 
-(defun emagent-acp-fs-sensitive-p (path)
+(defun emagent-acp-fs--inside-true-roots-p (true true-roots)
+  "Return non-nil when TRUE is inside one of TRUE-ROOTS."
+  (seq-some (lambda (root)
+              (or (string-prefix-p root true)
+                  (equal (file-name-as-directory true) root)))
+            true-roots))
+
+(defun emagent-acp-fs--true-roots (session)
+  "Return the true names of the roots of SESSION, cached in SESSION."
+  (let ((roots (emagent-acp-session-roots session))
+        (cache (emagent-acp-session-roots-cache session)))
+    (if (and cache (equal (car cache) roots))
+        (cdr cache)
+      (let ((true (mapcar (lambda (root)
+                            (file-name-as-directory
+                             (emagent-acp-fs--true-name root)))
+                          roots)))
+        (setf (emagent-acp-session-roots-cache session) (cons roots true))
+        true))))
+
+(defun emagent-acp-fs-sensitive-p (path &optional truename)
   "Return non-nil when PATH matches `emagent-acp-fs-sensitive-regexps'.
 The match ignores case, because many file systems do, and it tests
 both the expanded PATH and its true name, so neither \"..\" nor a
-symbolic link can hide a sensitive target."
+symbolic link can hide a sensitive target.  TRUENAME, when non-nil,
+is the resolved PATH."
   (let ((case-fold-search t)
-        (names (delete-dups (list path (expand-file-name path) (file-truename path)))))
+        (names (delete-dups (list path (expand-file-name path)
+                                  (or truename (emagent-acp-fs--true-name path))))))
     (seq-some (lambda (name)
                 (seq-some (lambda (regexp) (string-match-p regexp name))
                           emagent-acp-fs-sensitive-regexps))
@@ -88,18 +117,21 @@ Return nil when allowed, or an error plist."
    ((not (and (stringp path) (file-name-absolute-p path)))
     (emagent-acp-rpc-error emagent-acp-rpc-error-invalid-params
                            "Path must be absolute"))
-   ((and (not (emagent-acp-fs-inside-roots-p
-               path (emagent-acp-session-roots session)))
-         (not (funcall emagent-acp-fs-confirm-function operation path
-                       'outside-roots)))
-    (emagent-acp-rpc-error emagent-acp-rpc-error-invalid-params
-                           "Path is outside the session roots"))
-   ((and (eq operation 'write)
-         (emagent-acp-fs-sensitive-p path)
-         (not (funcall emagent-acp-fs-confirm-function operation path
-                       'sensitive)))
-    (emagent-acp-rpc-error emagent-acp-rpc-error-invalid-params
-                           "Write rejected by the user"))))
+   (t
+    (let ((true (emagent-acp-fs--true-name path)))
+      (cond
+       ((and (not (emagent-acp-fs--inside-true-roots-p
+                   true (emagent-acp-fs--true-roots session)))
+             (not (funcall emagent-acp-fs-confirm-function operation path
+                           'outside-roots)))
+        (emagent-acp-rpc-error emagent-acp-rpc-error-invalid-params
+                               "Path is outside the session roots"))
+       ((and (eq operation 'write)
+             (emagent-acp-fs-sensitive-p path true)
+             (not (funcall emagent-acp-fs-confirm-function operation path
+                           'sensitive)))
+        (emagent-acp-rpc-error emagent-acp-rpc-error-invalid-params
+                               "Write rejected by the user")))))))
 
 (defun emagent-acp-fs--lines (text line limit)
   "Return LIMIT lines of TEXT from the 1-based LINE.
@@ -117,7 +149,9 @@ A nil LINE or LIMIT means from the start or to the end."
 (defun emagent-acp-fs-read (session params)
   "Serve `fs/read_text_file' PARAMS for SESSION.
 Return (:result RESULT) or (:error ERROR)."
-  (let* ((path (plist-get params :path))
+  (let* ((path (emagent-acp-path-emacs
+                (emagent-acp-session-remote session)
+                (plist-get params :path)))
          (line (emagent-acp-json-value (plist-get params :line)))
          (limit (emagent-acp-json-value (plist-get params :limit)))
          (denied (emagent-acp-fs-check session 'read path))
@@ -152,7 +186,9 @@ Return (:result RESULT) or (:error ERROR)."
 (defun emagent-acp-fs-write (session params)
   "Serve `fs/write_text_file' PARAMS for SESSION.
 Return (:result RESULT) or (:error ERROR)."
-  (let* ((path (plist-get params :path))
+  (let* ((path (emagent-acp-path-emacs
+                (emagent-acp-session-remote session)
+                (plist-get params :path)))
          (content (plist-get params :content))
          (denied (or (emagent-acp-fs-check session 'write path)
                      (unless (stringp content)

@@ -41,6 +41,7 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'emagent-acp-json)
+(require 'emagent-acp-path)
 (require 'emagent-acp-rpc)
 (require 'emagent-acp-session)
 
@@ -51,6 +52,7 @@
   "The version of emagent-acp-client.")
 
 (define-error 'emagent-acp-unsupported "The agent does not support this")
+(define-error 'emagent-acp-invalid-path "Path is not on the agent host")
 
 ;;;; Connection
 
@@ -59,6 +61,7 @@
                (:copier nil))
   "One ACP agent connection."
   (name nil :documentation "Display name.")
+  (remote nil :documentation "TRAMP prefix of the host, or nil when local.")
   (rpc nil :documentation "The `emagent-acp-rpc' transport.")
   (state 'starting
          :documentation "One of `starting', `ready', `failed', `closed'.")
@@ -154,8 +157,12 @@ in `emagent-acp-rpc'.  Their presence decides what we advertise.
 
 STDERR-FUNCTION and LOG-FUNCTION are passed to the transport.
 Return the connection at once; it is `starting' until ON-READY."
-  (let* ((connection (emagent-acp-connection--make
+  (let* ((directory (file-name-as-directory
+                     (expand-file-name (or directory default-directory))))
+         (remote (emagent-acp-path-remote directory))
+         (connection (emagent-acp-connection--make
                       :name (or name (car command))
+                      :remote remote
                       :handlers (append (list :permission permission-handler
                                               :on-exit on-exit)
                                         request-handlers)))
@@ -356,11 +363,26 @@ An error in one subscriber does not stop the others."
   "Return DIRECTORY as an absolute path without a trailing slash."
   (directory-file-name (expand-file-name directory)))
 
+(defun emagent-acp--require-host (connection path)
+  "Signal `emagent-acp-invalid-path' unless PATH is on the host of CONNECTION."
+  (unless (equal (emagent-acp-connection-remote connection)
+                 (emagent-acp-path-remote path))
+    (signal 'emagent-acp-invalid-path
+            (list (format "%s is not on the host of %s"
+                          path (emagent-acp-connection-name connection))))))
+
+(defun emagent-acp--agent-path (connection path)
+  "Return the absolute Emacs path PATH as the agent of CONNECTION sees it."
+  (let ((absolute (emagent-acp--absolute-directory path)))
+    (emagent-acp--require-host connection absolute)
+    (emagent-acp-path-agent (emagent-acp-connection-remote connection)
+                            absolute)))
+
 (defun emagent-acp--session-params (connection cwd additional mcp-servers system-prompt)
   "Return the common lifecycle params for CONNECTION.
 CWD, ADDITIONAL, MCP-SERVERS and SYSTEM-PROMPT are the values to
 send; ADDITIONAL and SYSTEM-PROMPT are checked against the agent
-capabilities."
+capabilities.  Paths are sent as they are on the agent host."
   (when (and additional
              (not (emagent-acp-agent-capability
                    connection :sessionCapabilities :additionalDirectories)))
@@ -372,10 +394,13 @@ capabilities."
                (not (emagent-acp-agent-capability
                      connection :sessionCapabilities :systemPrompt :mode :override)))
       (signal 'emagent-acp-unsupported (list "systemPrompt override"))))
-  (append (list :cwd cwd :mcpServers (or mcp-servers emagent-acp-json-empty-array))
+  (append (list :cwd (emagent-acp--agent-path connection cwd)
+                :mcpServers (or mcp-servers emagent-acp-json-empty-array))
           (when additional
             (list :additionalDirectories
-                  (vconcat (mapcar #'emagent-acp--absolute-directory additional))))
+                  (vconcat (mapcar (lambda (directory)
+                                     (emagent-acp--agent-path connection directory))
+                                   additional))))
           (when system-prompt (list :systemPrompt system-prompt))))
 
 (defun emagent-acp--register-session (connection id cwd additional result)
@@ -383,9 +408,12 @@ capabilities."
 CWD and ADDITIONAL are its roots."
   (let ((session (or (gethash id (emagent-acp-connection-sessions connection))
                      (emagent-acp-session--make :id id :connection connection))))
-    (setf (emagent-acp-session-cwd session) cwd
+    (setf (emagent-acp-session-remote session)
+          (emagent-acp-connection-remote connection)
+          (emagent-acp-session-cwd session) cwd
           (emagent-acp-session-roots session)
           (cons cwd (mapcar #'emagent-acp--absolute-directory additional))
+          (emagent-acp-session-roots-cache session) nil
           (emagent-acp-session-state session) 'idle)
     (emagent-acp--absorb-session-result session result)
     (puthash id session (emagent-acp-connection-sessions connection))
@@ -500,6 +528,33 @@ that page unchanged, for callers that paginate themselves."
       (emagent-acp-session-list--page connection cwd cursor on-success on-error)
     (emagent-acp-session-list--all connection cwd nil on-success on-error 0 nil)))
 
+(defun emagent-acp--translate-session-info (connection info)
+  "Return SessionInfo INFO with paths as Emacs file names on CONNECTION."
+  (let ((remote (emagent-acp-connection-remote connection)))
+    (if (or (null remote) (not (consp info)))
+        info
+      (let ((copy (copy-sequence info)))
+        (when (stringp (plist-get copy :cwd))
+          (setq copy (plist-put copy :cwd
+                                (emagent-acp-path-emacs remote (plist-get copy :cwd)))))
+        (let ((additional (emagent-acp-json-value
+                           (plist-get copy :additionalDirectories))))
+          (when additional
+            (setq copy
+                  (plist-put copy :additionalDirectories
+                             (vconcat
+                              (mapcar (lambda (directory)
+                                        (if (stringp directory)
+                                            (emagent-acp-path-emacs remote directory)
+                                          directory))
+                                      (append additional nil)))))))
+        copy))))
+
+(defun emagent-acp-session-list--translate (connection infos)
+  "Return the SessionInfo list INFOS translated for CONNECTION."
+  (mapcar (lambda (info) (emagent-acp--translate-session-info connection info))
+          infos))
+
 (defun emagent-acp-session-list--all (connection cwd cursor on-success on-error pages sessions)
   "Collect the remaining `session/list' pages of CONNECTION and call ON-SUCCESS.
 CWD filters by directory.  CURSOR continues a previous page, or nil
@@ -511,7 +566,10 @@ broken cursor cannot spin forever."
   (emagent-acp-session-list--request
    connection cwd cursor
    (lambda (result)
-     (let* ((batch (append (emagent-acp-json-value (plist-get result :sessions)) nil))
+     (let* ((batch (emagent-acp-session-list--translate
+                    connection
+                    (append (emagent-acp-json-value
+                             (plist-get result :sessions)) nil)))
             (next-cursor (emagent-acp-json-value (plist-get result :nextCursor)))
             (sessions (append sessions batch))
             (pages (1+ pages)))
@@ -532,7 +590,10 @@ the (SESSIONS NEXT-CURSOR) arguments that the caller expects."
    (lambda (result)
      (when on-success
        (funcall on-success
-                (append (emagent-acp-json-value (plist-get result :sessions)) nil)
+                (emagent-acp-session-list--translate
+                 connection
+                 (append (emagent-acp-json-value
+                          (plist-get result :sessions)) nil))
                 (emagent-acp-json-value (plist-get result :nextCursor)))))
    on-error))
 
@@ -542,7 +603,7 @@ The transport calls ON-SUCCESS with the result and ON-ERROR with
 the error plist."
   (emagent-acp-rpc-request
    (emagent-acp-connection-rpc connection) "session/list"
-   (append (when cwd (list :cwd (emagent-acp--absolute-directory cwd)))
+   (append (when cwd (list :cwd (emagent-acp--agent-path connection cwd)))
            (when cursor (list :cursor cursor)))
    :on-success on-success
    :on-error on-error))
@@ -689,8 +750,9 @@ URI, when non-nil, names where the image came from."
 An image file becomes an image block when the agent accepts images.
 When TEXT is non-nil and the agent supports embedded context, embed
 it as the file contents.  Otherwise return a resource link."
-  (let ((uri (concat "file://" (expand-file-name file)))
-        (mime-type (emagent-acp-image-mime-type file)))
+  (let* ((remote (emagent-acp-connection-remote connection))
+         (uri (emagent-acp-path-file-uri remote (expand-file-name file)))
+         (mime-type (emagent-acp-image-mime-type file)))
     (cond
      ((and mime-type (emagent-acp-agent-capability connection :promptCapabilities :image))
       (emagent-acp-image-block

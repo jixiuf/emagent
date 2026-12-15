@@ -28,7 +28,17 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'subr-x)
 (require 'emagent-acp-json)
+(require 'emagent-acp-path)
+
+;; TRAMP's connection sharing does not handle the large data volume of
+;; an agent well.  Bind these around a remote `make-process'.  The
+;; first two names cover Emacs 29 and 30 and later, where TRAMP
+;; renamed the option.
+(defvar tramp-ssh-controlmaster-options)
+(defvar tramp-use-ssh-controlmaster-options)
+(defvar tramp-use-connection-share)
 
 (defgroup emagent-acp nil
   "Agent Client Protocol (ACP) client."
@@ -77,6 +87,12 @@ routed in each drain."
   (name nil :documentation "Display name, used in logs.")
   (send-function nil :documentation "Function of one string: write a line.")
   (process nil :documentation "The agent process, or nil for a test transport.")
+  (remote nil :documentation "TRAMP prefix of the host, or nil when local.")
+  (directory nil :documentation "Working directory of the agent process.")
+  (remote-pid nil :documentation "PID of the process on the remote host.")
+  (ready t :documentation "Non-nil when the process can receive input.")
+  (outbox nil :documentation "Lines waiting for a remote process to be ready.")
+  (reader nil :documentation "Process that reads remote stderr, or nil.")
   (next-id 0 :documentation "Next outgoing request id.")
   (pending (make-hash-table :test #'eql)
            :documentation "Outgoing request id -> (METHOD SUCCESS ERROR).")
@@ -355,7 +371,8 @@ batch use only: it blocks Emacs."
   (unless (emagent-acp-rpc-closed rpc)
     ;; Route what arrived before the exit, so no response is lost.
     (emagent-acp-rpc-drain-now rpc)
-    (setf (emagent-acp-rpc-closed rpc) t)
+    (setf (emagent-acp-rpc-closed rpc) t
+          (emagent-acp-rpc-outbox rpc) nil)
     (clrhash (emagent-acp-rpc-incoming rpc))
     (emagent-acp-rpc--fail-pending rpc (format "Agent exited: %s" event))
     (when-let* ((handler (emagent-acp-rpc-exit-handler rpc)))
@@ -398,6 +415,158 @@ are as in the slots of `emagent-acp-rpc'."
            (setq partial "")
            (emagent-acp-rpc--call rpc handler line)))))))
 
+(defun emagent-acp-rpc--process-exit (rpc process event stderr)
+  "Handle the exit of PROCESS of RPC with EVENT and STDERR.
+For a remote process STDERR is nil and the remote stderr reader owns
+its pipe; otherwise STDERR is the local stderr pipe process."
+  (unless (process-live-p process)
+    (if (emagent-acp-rpc-remote rpc)
+        (run-at-time 5 nil #'emagent-acp-rpc--cleanup-reader rpc)
+      (when (process-live-p stderr)
+        (run-at-time emagent-acp-shutdown-grace nil
+                     (lambda ()
+                       (when (process-live-p stderr)
+                         (delete-process stderr))))))
+    (emagent-acp-rpc--closed rpc (string-trim event))))
+
+(defun emagent-acp-rpc--ready-token ()
+  "Return a random marker that a remote wrapper prints when ready."
+  (format "emagent-acp-ready-%04x%04x%04x%04x"
+          (random #x10000) (random #x10000)
+          (random #x10000) (random #x10000)))
+
+(defun emagent-acp-rpc--remote-command (command token fifo)
+  "Return a remote shell command list that runs COMMAND after TOKEN.
+FIFO is a named pipe that the remote stderr reader creates.  The
+wrapper waits for FIFO, redirects its stderr there, prints TOKEN and
+then replaces itself with COMMAND.  TRAMP runs remote commands in a
+shell that reads its stdin one line at a time, so input written
+before COMMAND starts can be swallowed by that shell.  Waiting for
+TOKEN avoids the race, and the named pipe carries stderr without
+TRAMP's `:stderr' buffer, whose cleanup can signal the wrong
+process."
+  (let ((inner (mapconcat #'shell-quote-argument command " ")))
+    (list "sh" "-c"
+          (format (concat "exec 2>/dev/null; fifo=%s; n=0; "
+                          "while [ ! -p \"$fifo\" ] && [ \"$n\" -lt 500 ]; do "
+                          "sleep 0.01 2>/dev/null || sleep 1; n=$((n + 1)); done; "
+                          "[ -p \"$fifo\" ] || exit 1; "
+                          "exec 2>\"$fifo\"; printf '%%s\\n' %s >&2; exec %s")
+                  (shell-quote-argument fifo)
+                  (shell-quote-argument token)
+                  inner))))
+
+(defun emagent-acp-rpc--remote-reader-command (fifo)
+  "Return a remote shell command that prints the contents of FIFO.
+The command creates FIFO, removes it when it exits, and exits when
+the last writer closes it."
+  (list "sh" "-c"
+        (format (concat "fifo=%s; trap 'rm -f \"$fifo\"' EXIT; "
+                        "trap 'exit 1' HUP INT TERM; "
+                        "rm -f \"$fifo\"; mkfifo \"$fifo\" || exit 1; "
+                        "cat \"$fifo\"")
+                (shell-quote-argument fifo))))
+
+(defun emagent-acp-rpc--send-line (rpc line)
+  "Send LINE to the process of RPC, or queue it until a remote is ready."
+  (if (emagent-acp-rpc-ready rpc)
+      (let ((process (emagent-acp-rpc-process rpc)))
+        (when (and process (process-live-p process))
+          (process-send-string process line)))
+    (push line (emagent-acp-rpc-outbox rpc))))
+
+(defun emagent-acp-rpc--remote-ready (rpc)
+  "Send the lines queued in RPC now that its remote process is ready."
+  (unless (emagent-acp-rpc-ready rpc)
+    (setf (emagent-acp-rpc-ready rpc) t)
+    (let ((lines (nreverse (emagent-acp-rpc-outbox rpc)))
+          (process (emagent-acp-rpc-process rpc)))
+      (setf (emagent-acp-rpc-outbox rpc) nil)
+      (when (and process (process-live-p process))
+        (dolist (line lines)
+          (unless (emagent-acp-rpc-closed rpc)
+            (process-send-string process line)))))))
+
+(defun emagent-acp-rpc--remote-reader-line (rpc token line handler)
+  "Handle one LINE of stderr from the remote reader of RPC.
+The line equal to TOKEN marks the agent ready; other lines pass to
+HANDLER."
+  (if (equal line token)
+      (emagent-acp-rpc--remote-ready rpc)
+    (when handler (funcall handler line))))
+
+(defun emagent-acp-rpc--remote-reader (rpc token fifo handler)
+  "Start a remote process that reads stderr from FIFO for RPC.
+TOKEN is the readiness marker and HANDLER receives the other lines.
+Return the reader process."
+  (let ((partial "")
+        feed)
+    (setq feed
+          (lambda (text)
+            (let ((data (concat partial text)) (start 0) pos)
+              (while (setq pos (string-search "\n" data start))
+                (emagent-acp-rpc--remote-reader-line
+                 rpc token (substring data start pos) handler)
+                (setq start (1+ pos)))
+              (setq partial (substring data start)))))
+    (let ((tramp-use-connection-share 'suppress)
+          (tramp-use-ssh-controlmaster-options 'suppress)
+          (tramp-ssh-controlmaster-options
+           "-o ControlMaster=no -o ControlPath=none"))
+      (make-process
+       :name (format "emagent-acp-stderr<%s>"
+                     (or (emagent-acp-rpc-name rpc) "agent"))
+       :command (emagent-acp-rpc--remote-reader-command fifo)
+       :connection-type 'pipe
+       :coding 'utf-8-unix
+       :noquery t
+       :file-handler t
+       :filter (lambda (_process text) (funcall feed text))
+       :sentinel
+       (lambda (process _event)
+         (unless (process-live-p process)
+           (unless (string-empty-p partial)
+             (let ((line partial))
+               (setq partial "")
+               (emagent-acp-rpc--remote-reader-line
+                rpc token line handler)))))))))
+
+(defun emagent-acp-rpc--cleanup-reader (rpc)
+  "Stop the stderr reader of RPC when it is still live."
+  (let ((reader (emagent-acp-rpc-reader rpc)))
+    (when (and reader (process-live-p reader))
+      (ignore-errors (delete-process reader)))))
+
+(defun emagent-acp-rpc--discard-stderr (remote reader stderr)
+  "Release stderr resources after a failed start.
+REMOTE is the TRAMP prefix or nil.  READER is the remote stderr
+process, if any, and STDERR is the local pipe process, if any."
+  (if remote
+      (when (process-live-p reader)
+        (ignore-errors (delete-process reader)))
+    (when stderr (delete-process stderr))))
+
+(defun emagent-acp-rpc--make-process (rpc command stderr)
+  "Start the agent process for RPC with COMMAND and STDERR.
+STDERR is a pipe process for a local agent, or nil for a remote one.
+Return the process."
+  (let ((tramp-use-connection-share 'suppress)
+        (tramp-use-ssh-controlmaster-options 'suppress)
+        (tramp-ssh-controlmaster-options "-o ControlMaster=no -o ControlPath=none"))
+    (make-process
+     :name (format "emagent-acp<%s>" (car command))
+     :command command
+     :connection-type 'pipe
+     :coding 'utf-8-unix
+     :noquery t
+     :file-handler t
+     :stderr stderr
+     :filter (lambda (_process text)
+               (emagent-acp-rpc--log rpc 'in text)
+               (emagent-acp-rpc-receive rpc text))
+     :sentinel (lambda (process event)
+                 (emagent-acp-rpc--process-exit rpc process event stderr)))))
+
 (cl-defun emagent-acp-rpc-start (&key name command directory environment
                                       request-handler notification-handler
                                       error-handler exit-handler
@@ -405,6 +574,7 @@ are as in the slots of `emagent-acp-rpc'."
   "Start the agent COMMAND (a list of strings) and connect to it.
 NAME is the display name (default: the program name).
 DIRECTORY is the working directory (default `default-directory').
+When DIRECTORY is a TRAMP file name, the command runs on that host.
 ENVIRONMENT is a list of \"VAR=VALUE\" strings added to the
 environment, or a function of no arguments that returns that list;
 it is called once, when the agent starts, so a caller can look the
@@ -419,41 +589,38 @@ Return the `emagent-acp-rpc' object."
                :notification-handler notification-handler
                :error-handler error-handler :exit-handler exit-handler
                :log-function log-function))
-         (default-directory (file-name-as-directory
-                             (expand-file-name
-                              (or directory default-directory))))
+         (directory (file-name-as-directory
+                     (expand-file-name (or directory default-directory))))
+         (default-directory directory)
+         (remote (file-remote-p directory))
          (environment (if (functionp environment) (funcall environment) environment))
          (process-environment (append environment process-environment))
-         (stderr (emagent-acp-rpc--stderr-pipe rpc (car command) stderr-function))
+         (token (and remote (emagent-acp-rpc--ready-token)))
+         (fifo (and remote (format "/tmp/emagent-acp-%s.fifo" token)))
+         (stderr (and (not remote)
+                      (emagent-acp-rpc--stderr-pipe
+                       rpc (car command) stderr-function)))
+         (reader (and remote
+                      (emagent-acp-rpc--remote-reader
+                       rpc token fifo stderr-function)))
+         (launch (if remote
+                     (emagent-acp-rpc--remote-command command token fifo)
+                   command))
          process)
+    (setf (emagent-acp-rpc-remote rpc) remote
+          (emagent-acp-rpc-directory rpc) directory
+          (emagent-acp-rpc-reader rpc) reader
+          (emagent-acp-rpc-ready rpc) (not remote))
     (unwind-protect
-        (setq process
-              (make-process
-               :name (format "emagent-acp<%s>" (car command))
-               :command command
-               :connection-type 'pipe
-               :coding 'utf-8-unix
-               :noquery t
-               :stderr stderr
-               :filter (lambda (_process text)
-                         (emagent-acp-rpc--log rpc 'in text)
-                         (emagent-acp-rpc-receive rpc text))
-               :sentinel
-               (lambda (process event)
-                 (unless (process-live-p process)
-                   ;; Let the stderr pipe deliver its remaining output.  A
-                   ;; descendant may hold it open after the agent exits.
-                   (when (process-live-p stderr)
-                     (run-at-time emagent-acp-shutdown-grace nil
-                                  (lambda ()
-                                    (when (process-live-p stderr)
-                                      (delete-process stderr)))))
-                   (emagent-acp-rpc--closed rpc (string-trim event))))))
+        (setq process (emagent-acp-rpc--make-process rpc launch stderr))
       (unless process
-        (delete-process stderr)))
+        (emagent-acp-rpc--discard-stderr remote reader stderr)))
     (setf (emagent-acp-rpc-process rpc) process
           (emagent-acp-rpc-send-function rpc)
-          (lambda (line) (process-send-string process line)))
+          (lambda (line) (emagent-acp-rpc--send-line rpc line)))
+    (when remote
+      (setf (emagent-acp-rpc-remote-pid rpc)
+            (process-get process 'remote-pid)))
     rpc))
 
 (defun emagent-acp-rpc-live-p (rpc)
@@ -462,23 +629,49 @@ Return the `emagent-acp-rpc' object."
        (or (null (emagent-acp-rpc-process rpc))
            (process-live-p (emagent-acp-rpc-process rpc)))))
 
+(defun emagent-acp-rpc--terminate-local (process)
+  "Close the stdin of local PROCESS and stop its process group."
+  (ignore-errors (process-send-eof process))
+  (let ((pid (process-id process)))
+    ;; A negative pid signals the whole process group, so the
+    ;; commands that the agent started stop too.
+    (ignore-errors (signal-process (- pid) 'SIGTERM))
+    (run-at-time emagent-acp-shutdown-grace nil
+                 (lambda ()
+                   (when (process-live-p process)
+                     (ignore-errors (signal-process (- pid) 'SIGKILL))
+                     (delete-process process))))))
+
+(defun emagent-acp-rpc--terminate-remote (rpc process)
+  "Stop the remote PROCESS of RPC with SIGTERM, then SIGKILL.
+Over TRAMP, `process-send-eof' sends a literal control-D to a pty
+instead of closing the input, and a local signal does not reach the
+remote pid; send the signal with a remote `kill'."
+  (let ((pid (emagent-acp-rpc-remote-pid rpc))
+        (directory (emagent-acp-rpc-directory rpc)))
+    (if pid
+        (emagent-acp-path--kill-remote directory pid 'SIGTERM)
+      (ignore-errors (signal-process (- (process-id process)) 'SIGTERM)))
+    (run-at-time emagent-acp-shutdown-grace nil
+                 (lambda ()
+                   (when (process-live-p process)
+                     (if pid
+                         (emagent-acp-path--kill-remote directory pid 'SIGKILL)
+                       (ignore-errors (signal-process (- (process-id process)) 'SIGKILL)))
+                     (ignore-errors (delete-process process))
+                     (emagent-acp-rpc--cleanup-reader rpc))))))
+
 (defun emagent-acp-rpc-shutdown (rpc)
-  "Close RPC: close the agent's stdin, then stop its process group.
-The agent gets SIGTERM, then SIGKILL after
+  "Close RPC and stop its agent process.
+A local agent gets its stdin closed and its process group signalled.
+A remote agent gets a remote SIGTERM, then SIGKILL after
 `emagent-acp-shutdown-grace' seconds.  Safe to call twice."
   (let ((process (emagent-acp-rpc-process rpc)))
     (emagent-acp-rpc--closed rpc "shutdown")
     (when (and process (process-live-p process))
-      (ignore-errors (process-send-eof process))
-      (let ((pid (process-id process)))
-        ;; A negative pid signals the whole process group, so the
-        ;; commands that the agent started stop too.
-        (ignore-errors (signal-process (- pid) 'SIGTERM))
-        (run-at-time emagent-acp-shutdown-grace nil
-                     (lambda ()
-                       (when (process-live-p process)
-                         (ignore-errors (signal-process (- pid) 'SIGKILL))
-                         (delete-process process))))))))
+      (if (emagent-acp-rpc-remote rpc)
+          (emagent-acp-rpc--terminate-remote rpc process)
+        (emagent-acp-rpc--terminate-local process)))))
 
 ;;;; Log
 

@@ -23,6 +23,7 @@
 
 (require 'cl-lib)
 (require 'emagent-acp-json)
+(require 'emagent-acp-path)
 
 ;;;; Structures
 
@@ -54,8 +55,10 @@
   "The state of one ACP session.  The source of truth for views."
   (id nil :documentation "The ACP sessionId.")
   (connection nil :documentation "The owning `emagent-acp-connection'.")
+  (remote nil :documentation "TRAMP prefix of the host, or nil when local.")
   (cwd nil :documentation "The absolute working directory.")
   (roots nil :documentation "Absolute root directories, cwd first.")
+  (roots-cache nil :documentation "Cons (ROOTS . TRUENAMES) for the fs provider.")
   (state 'idle :documentation "One of `idle', `prompting', `cancelling', `closed'.")
   (entries nil :documentation "Transcript entries, newest first.")
   (tool-calls (make-hash-table :test #'equal)
@@ -131,8 +134,21 @@ Otherwise a new message starts.  Return (MESSAGE . NEW-P)."
     (list :type (if (cdr found) 'message-new 'message-append)
           :entry message :text text)))
 
-(defun emagent-acp-session--patch-tool (tool update creating)
-  "Patch TOOL with the fields of UPDATE.
+(defun emagent-acp-session--translate-paths (remote items)
+  "Return ITEMS as a vector with each `:path' translated from REMOTE.
+When REMOTE is nil, return ITEMS unchanged."
+  (if (or (null remote) (null items))
+      items
+    (vconcat
+     (mapcar (lambda (item)
+               (if (and (consp item) (stringp (plist-get item :path)))
+                   (plist-put (copy-sequence item) :path
+                              (emagent-acp-path-emacs remote (plist-get item :path)))
+                 item))
+             (append items nil)))))
+
+(defun emagent-acp-session--patch-tool (tool update creating remote)
+  "Patch TOOL with the fields of UPDATE, translating paths from REMOTE.
 When CREATING, a field that is absent resets the slot to its
 default.  Otherwise an absent or null field keeps the old value,
 and `content' and `locations' replace the whole array."
@@ -143,10 +159,16 @@ and `content' and `locations' replace the whole array."
     (field :title emagent-acp-tool-call-title)
     (field :name emagent-acp-tool-call-name)
     (field :kind emagent-acp-tool-call-kind)
-    (field :content emagent-acp-tool-call-content)
-    (field :locations emagent-acp-tool-call-locations)
     (field :rawInput emagent-acp-tool-call-raw-input)
     (field :rawOutput emagent-acp-tool-call-raw-output))
+  (let ((content (emagent-acp-json-value (plist-get update :content))))
+    (when (or content creating)
+      (setf (emagent-acp-tool-call-content tool)
+            (emagent-acp-session--translate-paths remote content))))
+  (let ((locations (emagent-acp-json-value (plist-get update :locations))))
+    (when (or locations creating)
+      (setf (emagent-acp-tool-call-locations tool)
+            (emagent-acp-session--translate-paths remote locations))))
   (let ((status (emagent-acp-json-value (plist-get update :status))))
     (cond (status (setf (emagent-acp-tool-call-status tool) status))
           (creating (setf (emagent-acp-tool-call-status tool) "pending")))))
@@ -166,7 +188,8 @@ An update for an unknown id creates the tool call, and a second
         (puthash id tool table)
         (emagent-acp-session--close-open-message session)
         (push tool (emagent-acp-session-entries session)))
-      (emagent-acp-session--patch-tool tool update (and creating new))
+      (emagent-acp-session--patch-tool tool update (and creating new)
+                                       (emagent-acp-session-remote session))
       (list :type (if new 'tool-new 'tool-update) :entry tool))))
 
 (defun emagent-acp-session-apply (session update)
